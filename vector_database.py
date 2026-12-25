@@ -1,23 +1,30 @@
 
+import os
+import json
 import faiss
 import numpy as np
-import json
-import os
+
+from pathlib import Path
+from text_processor import create_chunks
+from embedding_generator import model, generate_embeddings
 
 
-# Create FAISS index
-def create_vector_database(chunks, embeddings):
+# Database storage location
+VECTOR_FOLDER = "vector_store"
+INDEX_PATH = os.path.join(VECTOR_FOLDER, "index.faiss")
+CHUNKS_PATH = os.path.join(VECTOR_FOLDER, "chunks.json")
 
-    # Convert embeddings into float32
-    embeddings = np.array(
-        embeddings,
-        dtype=np.float32
-    )
+
+def save_vector_database(chunks, embeddings):
+    """Save embeddings and their original page metadata."""
+
+    os.makedirs(VECTOR_FOLDER, exist_ok=True)
+
+    embeddings = np.asarray(embeddings, dtype=np.float32).copy()
 
     # Normalize vectors for cosine similarity
     faiss.normalize_L2(embeddings)
 
-    # Get embedding dimensions
     dimension = embeddings.shape[1]
 
     # Create FAISS index
@@ -26,62 +33,47 @@ def create_vector_database(chunks, embeddings):
     # Add embeddings to index
     index.add(embeddings)
 
-    print("FAISS database created successfully!")
-
-    return index
-
-
-# Save database and chunks
-def save_vector_database(index, chunks):
-
-    os.makedirs("vector_store", exist_ok=True)
-
     # Save FAISS index
-    faiss.write_index(
-        index,
-        "vector_store/index.faiss"
-    )
+    faiss.write_index(index, INDEX_PATH)
 
-    # Save original text chunks
-    with open(
-        "vector_store/chunks.json",
-        "w",
-        encoding="utf-8"
-    ) as file:
-
+    # Save corresponding text and page numbers
+    with open(CHUNKS_PATH, "w", encoding="utf-8") as file:
         json.dump(chunks, file, ensure_ascii=False, indent=4)
 
-    print("Vector database saved successfully!")
+    print("\nVector database saved successfully!")
+    print("Total vectors:", index.ntotal)
+    print("Vector dimensions:", dimension)
 
 
-# Load database
 def load_vector_database():
+    """Load the saved FAISS index and text chunks."""
 
-    index = faiss.read_index(
-        "vector_store/index.faiss"
-    )
+    if not os.path.exists(INDEX_PATH):
+        raise FileNotFoundError("FAISS index not found.")
 
-    with open(
-        "vector_store/chunks.json",
-        "r",
-        encoding="utf-8"
-    ) as file:
+    if not os.path.exists(CHUNKS_PATH):
+        raise FileNotFoundError("Chunks file not found.")
 
+    index = faiss.read_index(INDEX_PATH)
+
+    with open(CHUNKS_PATH, "r", encoding="utf-8") as file:
         chunks = json.load(file)
 
     return index, chunks
 
 
-# Search relevant chunks
-def search_similar_chunks(query, index, chunks, model, top_k=3):
+def search_similar_chunks(question, top_k=3):
+    """Find the most relevant PDF chunks for a question."""
 
-    # Convert question into embedding
+    index, chunks = load_vector_database()
+
+    # Convert question into an embedding
     query_embedding = model.encode(
-        [query],
+        [question],
         convert_to_numpy=True
     )
 
-    query_embedding = np.array(
+    query_embedding = np.asarray(
         query_embedding,
         dtype=np.float32
     )
@@ -89,7 +81,7 @@ def search_similar_chunks(query, index, chunks, model, top_k=3):
     # Normalize query vector
     faiss.normalize_L2(query_embedding)
 
-    # Search similar vectors
+    # Search FAISS index
     scores, indices = index.search(
         query_embedding,
         min(top_k, index.ntotal)
@@ -99,67 +91,50 @@ def search_similar_chunks(query, index, chunks, model, top_k=3):
 
     for score, idx in zip(scores[0], indices[0]):
 
-        if idx != -1:
+        if idx == -1:
+            continue
 
-            results.append({
-                "text": chunks[idx],
-                "similarity": float(score)
-            })
+        results.append({
+            "page": chunks[idx]["page"],
+            "text": chunks[idx]["text"],
+            "score": float(score)
+        })
 
     return results
 
 
-# Main execution
 if __name__ == "__main__":
 
-    from sentence_transformers import SentenceTransformer
+    # Read extracted PDF text
+    pdf_text_path = Path(
+        "extracted_results/complete_extracted_text.txt"
+    )
 
-    from pdf_extractor import extract_text
-    from text_processor import clean_text, create_chunks
-    from embedding_generator import generate_embeddings
+    text = pdf_text_path.read_text(encoding="utf-8")
 
-    print("Loading embedding model...")
-
-    model = SentenceTransformer("all-MiniLM-L6-v2")
-
-    pdf_path = "sample_pdfs/sample.pdf"
-
-    # Extract PDF text
-    text = extract_text(pdf_path)
-
-    # Clean text
-    cleaned_text = clean_text(text)
-
-    # Create chunks
-    chunks = create_chunks(cleaned_text)
+    # Create page-aware chunks
+    chunks = create_chunks(text)
 
     # Generate embeddings
+    print("\nGenerating PDF embeddings...")
     embeddings = generate_embeddings(chunks)
 
-    # Create vector database
-    index = create_vector_database(
-        chunks,
-        embeddings
-    )
-
-    # Save database
-    save_vector_database(index, chunks)
+    # Save vector database
+    save_vector_database(chunks, embeddings)
 
     # Test semantic search
-    query = input("\nEnter your question: ")
+    question = "What is pipeline throughput?"
 
-    results = search_similar_chunks(
-        query,
-        index,
-        chunks,
-        model
-    )
+    print("\nTesting semantic search...")
+    print("Question:", question)
 
-    print("\nSEARCH RESULTS")
-    print("-------------------------")
+    results = search_similar_chunks(question, top_k=3)
 
-    for i, result in enumerate(results):
+    for i, result in enumerate(results, start=1):
 
-        print(f"\nResult {i + 1}")
-        print("Text:", result["text"])
-        print("Similarity:", round(result["similarity"], 4))
+        print(f"\nResult {i}")
+        print("Page:", result["page"])
+        print("Similarity score:", round(result["score"], 4))
+        print("Text:", result["text"][:400])
+
+    print("\nFAISS search test completed!")

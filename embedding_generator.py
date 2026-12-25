@@ -1,19 +1,35 @@
 
 from sentence_transformers import SentenceTransformer
+import numpy as np
 
-from pdf_extractor import extract_text
-from text_processor import clean_text, create_chunks
+from text_processor import create_chunks
 
 
-# Load embedding model
-model = SentenceTransformer("all-MiniLM-L6-v2")
+# Load the embedding model
+MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+
+model = SentenceTransformer(MODEL_NAME)
 
 
 def generate_embeddings(chunks):
+    """
+    Generate numerical embeddings for PDF text chunks.
+
+    Each chunk contains:
+    - page: Original PDF page number
+    - text: Extracted text
+    """
+
+    if not chunks:
+        raise ValueError("No text chunks provided.")
+
+    texts = [chunk["text"] for chunk in chunks]
 
     embeddings = model.encode(
-        chunks,
-        convert_to_numpy=True
+        texts,
+        convert_to_numpy=True,
+        show_progress_bar=True,
+        batch_size=32
     )
 
     return embeddings
@@ -21,29 +37,31 @@ def generate_embeddings(chunks):
 
 if __name__ == "__main__":
 
-    pdf_path = "sample_pdfs/sample.pdf"
+    from pathlib import Path
 
-    # Step 1: Extract PDF text
-    text = extract_text(pdf_path)
+    # Read extracted PDF text
+    file_path = Path(
+        "extracted_results/complete_extracted_text.txt"
+    )
 
-    # Step 2: Clean extracted text
-    cleaned_text = clean_text(text)
+    text = file_path.read_text(encoding="utf-8")
 
-    # Step 3: Create chunks
-    chunks = create_chunks(cleaned_text)
+    # Create page-aware chunks
+    chunks = create_chunks(text)
 
-    # Step 4: Generate embeddings
+    print("\nGenerating embeddings...")
+
     embeddings = generate_embeddings(chunks)
 
-    print("\nPDF PROCESSING COMPLETED")
-    print("------------------------")
-
+    print("\nEMBEDDING RESULTS")
+    print("-------------------------")
     print("Total chunks:", len(chunks))
     print("Embedding shape:", embeddings.shape)
+    print("Vector dimensions:", embeddings.shape[1])
+    print("First chunk page:", chunks[0]["page"])
+    print("First embedding:", embeddings[0][:5])
 
-    for i, chunk in enumerate(chunks):
+    # Validate output
+    assert embeddings.shape == (len(chunks), 384)
 
-        print(f"\nChunk {i + 1}:")
-        print(chunk)
-
-        print("Vector dimensions:", len(embeddings[i]))
+    print("\nSUCCESS: All embeddings generated!")

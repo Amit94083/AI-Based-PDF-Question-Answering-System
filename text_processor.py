@@ -2,64 +2,73 @@
 import re
 
 
-# Function to clean extracted PDF text
 def clean_text(text):
-
-    # Remove extra spaces
-    text = re.sub(r'[ \t]+', ' ', text)
-
-    # Remove excessive blank lines
-    text = re.sub(r'\n+', '\n', text)
-
-    # Remove leading and trailing spaces
-    text = text.strip()
-
-    return text
+    """Clean unnecessary spaces and blank lines."""
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n+", "\n", text)
+    return text.strip()
 
 
-# Function to divide text into chunks
-def create_chunks(text, chunk_size=100, overlap=20):
+def extract_pages(text):
+    """Separate the extracted PDF text page by page."""
 
-    words = text.split()
+    pattern = r"={10,}\s*PAGE\s+(\d+)\s*={10,}"
+    matches = list(re.finditer(pattern, text, re.IGNORECASE))
 
+    pages = []
+
+    for i, match in enumerate(matches):
+        page_number = int(match.group(1))
+        start = match.end()
+
+        if i + 1 < len(matches):
+            end = matches[i + 1].start()
+        else:
+            end = len(text)
+
+        page_text = clean_text(text[start:end])
+
+        if page_text:
+            pages.append({
+                "page": page_number,
+                "text": page_text
+            })
+
+    if not matches and text.strip():
+        pages.append({
+            "page": 1,
+            "text": clean_text(text)
+        })
+
+    return pages
+
+
+def create_chunks(text, chunk_size=180, overlap=40):
+    """Create text chunks while preserving original page numbers."""
+
+    if chunk_size <= 0 or overlap < 0 or overlap >= chunk_size:
+        raise ValueError("Invalid chunk_size or overlap.")
+
+    pages = extract_pages(text)
     chunks = []
 
-    start = 0
+    for page in pages:
+        words = page["text"].split()
+        start = 0
 
-    while start < len(words):
+        while start < len(words):
+            end = min(start + chunk_size, len(words))
 
-        end = start + chunk_size
+            chunk_text = " ".join(words[start:end])
 
-        chunk = words[start:end]
+            chunks.append({
+                "page": page["page"],
+                "text": chunk_text
+            })
 
-        chunks.append(" ".join(chunk))
+            if end == len(words):
+                break
 
-        start += chunk_size - overlap
+            start += chunk_size - overlap
 
     return chunks
-
-
-if __name__ == "__main__":
-
-    from pdf_extractor import extract_text
-
-    pdf_path = "sample_pdfs/sample.pdf"
-
-    # Extract PDF text
-    text = extract_text(pdf_path)
-
-    # Clean PDF text
-    cleaned_text = clean_text(text)
-
-    print("\nCLEANED TEXT:")
-    print(cleaned_text)
-
-    # Divide text into chunks
-    chunks = create_chunks(cleaned_text)
-
-    print("\nTOTAL CHUNKS:", len(chunks))
-
-    for i, chunk in enumerate(chunks):
-
-        print(f"\nCHUNK {i + 1}:")
-        print(chunk)

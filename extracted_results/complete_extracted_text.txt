@@ -1,0 +1,592 @@
+AI-BASED PDF QUESTION ANSWERING SYSTEM
+COMPLETE PDF EXTRACTION
+============================================================
+
+
+============================================================
+PAGE 1
+============================================================
+
+PAGE NUMBER: 1
+
+[PRINTED TEXT]
+CS & IT ENGINEERING
+2024
+COMPUTER ORGANIZATION AND ARCHITECTURE
+Pipeline Processing
+Lecture No.- 02
+By- Vishvadeep Gothi sir
+PW WALLAH
+
+[HANDWRITTEN CONTENT]
+None
+
+[MATHEMATICAL EXPRESSIONS]
+None
+
+============================================================
+PAGE 2
+============================================================
+
+PAGE NUMBER: 2
+
+[PRINTED TEXT]
+Recap of Previous Lecture
+Topic Pipeline Processing
+Topic Pipeline Cycle Time
+Topic Speed Up
+
+[HANDWRITTEN CONTENT]
+None
+
+[MATHEMATICAL EXPRESSIONS]
+None
+
+============================================================
+PAGE 3
+============================================================
+
+PAGE NUMBER: 3
+
+[PRINTED TEXT]
+Topics to be Covered
+Topic Pipeline Throughput
+Topic Latency
+Topic Instruction Pipeline
+
+[HANDWRITTEN CONTENT]
+\frac{n * t_n}{(k+n-1) t_p}
+
+[MATHEMATICAL EXPRESSIONS]
+$$\frac{n \times t_n}{(k+n-1)t_p}$$
+
+============================================================
+PAGE 4
+============================================================
+
+PAGE NUMBER: 4
+
+[PRINTED TEXT]
+[NAT]
+
+#Q. The time delay of the four segments in pipeline are as shown follows:
+$t_{1} = 50\text{ns}, t_{2} = 30\text{ns}, t_{3} = 95\text{ns},$ and $t_{4} = 45\text{ns}.$
+The interface registers delay time $t_{r} = 5\text{ ns}.$
+How long would it take to process 100 tasks in the pipeline?
+
+[HANDWRITTEN CONTENT]
+$t_p = 95 + 5 = 100\text{ ns}$
+$n = 100$
+$k = 4$
+
+$\text{time} = (4 + 100 - 1)\times 100$ (Note: the handwritten multiplication symbol is omitted in original writing as $(4+100-1)\text{ }100$)
+$= 10300\text{ ns}$
+
+[MATHEMATICAL EXPRESSIONS]
+$[NAT]$
+$t_{1} = 50\text{ns}$
+$t_{2} = 30\text{ns}$
+$t_{3} = 95\text{ns}$
+$t_{4} = 45\text{ns}$
+$t_{r} = 5\text{ ns}$
+$t_p = 95 + 5 = 100\text{ ns}$
+$n = 100$
+$k = 4$
+$\text{time} = (4 + 100 - 1) 100$
+$\text{time} = 10300\text{ ns}$
+
+============================================================
+PAGE 5
+============================================================
+
+PAGE NUMBER: 5
+
+[PRINTED TEXT]
+[NAT]
+#Q. How can we reduce the total time about the one-half of the time calculated in above question?
+
+[HANDWRITTEN CONTENT]
+seg 3 with delay is decomposed into 2 segments with delays 50ns, 45ns
+$t_1 = 50ns$
+$t_2 = 30ns$
+$t_{31} = 50ns$
+$t_{32} = 45ns$
+$t_4 = 45ns$
+
+$k = 5$
+$t_p = 50 + 5 = 55ns$
+$n = 100$
+
+pipeline time
+$= (5 + 100 - 1) 55$
+$= 5720\ ns$
+
+[MATHEMATICAL EXPRESSIONS]
+$t_1 = 50\text{ ns}$
+$t_2 = 30\text{ ns}$
+$t_{31} = 50\text{ ns}$
+$t_{32} = 45\text{ ns}$
+$t_4 = 45\text{ ns}$
+$k = 5$
+$t_p = 50 + 5 = 55\text{ ns}$
+$n = 100$
+$(5 + 100 - 1) 55 = 5720\text{ ns}$
+
+============================================================
+PAGE 6
+============================================================
+
+PAGE NUMBER: 6
+
+[PRINTED TEXT]
+(None)
+
+[HANDWRITTEN CONTENT]
+Learning :-
+If seg. delays are almost equal then pipeline performs better.
+
+[MATHEMATICAL EXPRESSIONS]
+(None)
+
+============================================================
+PAGE 7
+============================================================
+
+PAGE NUMBER: 7
+
+[PRINTED TEXT]
+(None)
+
+[HANDWRITTEN CONTENT]
+Quest$^n$) There are 2 pipelines
+old
+5 segments with delay
+$s1 \Rightarrow 5\text{ ns}$
+$s2 \Rightarrow 12\text{ ns}$
+$s3 \Rightarrow 9\text{ ns}$
+$s4 \Rightarrow 20\text{ ns}$
+$s5 \Rightarrow 8\text{ ns}$
+
+new
+$s4$ divided into 2
+segments with delays
+$13\text{ ns}$, $7\text{ ns}$.
+
+1. speed up of new pipeline as compared to old, for 50 inputs
+2. ———————————————— $\parallel$ ———————————————— $\parallel$ —————— in ideal condition
+
+[MATHEMATICAL EXPRESSIONS]
+$s1 \Rightarrow 5\text{ ns}$
+$s2 \Rightarrow 12\text{ ns}$
+$s3 \Rightarrow 9\text{ ns}$
+$s4 \Rightarrow 20\text{ ns}$
+$s5 \Rightarrow 8\text{ ns}$
+$13\text{ ns}, 7\text{ ns}$
+
+============================================================
+PAGE 8
+============================================================
+
+PAGE NUMBER: 8
+
+[PRINTED TEXT]
+(None)
+
+[HANDWRITTEN CONTENT]
+old
+k = 5
+tp = 20 ns
+n = 50
+
+time
+= (5 + 50 - 1) 20
+= 1080 ns
+
+new
+k = 6
+tp = 13 ns
+n = 50
+
+time = (6 + 50 - 1) 13
+= 715 ns
+
+1. speed up = \frac{1080}{715} = 1.51
+
+2. S = \frac{(k + n - 1) tp_{old}}{(k + n - 1) tp_{new}}
+
+= \frac{20}{13}
+
+= 1.54
+
+[MATHEMATICAL EXPRESSIONS]
+\text{old}
+k = 5
+t_{p} = 20\text{ ns}
+n = 50
+
+\text{time} = (5 + 50 - 1) 20 = 1080\text{ ns}
+
+\text{new}
+k = 6
+t_{p} = 13\text{ ns}
+n = 50
+
+\text{time} = (6 + 50 - 1) 13 = 715\text{ ns}
+
+1. \text{speed up} = \frac{1080}{715} = 1.51
+
+2. S = \frac{(k + n - 1) t_{p_{old}}}{(k + n - 1) t_{p_{new}}} = \frac{20}{13} = 1.54
+
+============================================================
+PAGE 9
+============================================================
+
+PAGE NUMBER: 9
+
+[PRINTED TEXT]
+[NAT]
+
+#Q. Consider a non-pipelined processor with a clock rate of 4 gigahertz and average cycles per instruction of 5. The same processor is upgraded to a pipelined processor with five stages; but due to the internal pipeline delay, the clock speed is reduced to 3 gigahertz. Assume that there are no stalls in the pipeline. The speed up achieved in this pipelined processor is ________.
+
+[HANDWRITTEN CONTENT]
+Non-pipeline
+cycle time = $\frac{1}{4\text{GHz}} = 0.25\text{ ns}$
+$t_n = 5 * 0.25\text{ ns} = 1.25\text{ ns}$
+
+Pipeline
+$k = 5$
+pipeline cycle time ($t_p$) = $\frac{1}{3\text{GHz}} = 0.33\text{ ns}$
+
+$S = \frac{t_n}{t_p} = \frac{1.25}{0.33} = 3.75$
+
+[MATHEMATICAL EXPRESSIONS]
+\text{cycle time} = \frac{1}{4\text{ GHz}} = 0.25\text{ ns}
+t_n = 5 \times 0.25\text{ ns} = 1.25\text{ ns}
+k = 5
+\text{pipeline cycle time } (t_p) = \frac{1}{3\text{ GHz}} = 0.33\text{ ns}
+S = \frac{t_n}{t_p} = \frac{1.25}{0.33} = 3.75
+
+============================================================
+PAGE 10
+============================================================
+
+PAGE NUMBER: 10
+
+[PRINTED TEXT]
+(None)
+
+[HANDWRITTEN CONTENT]
+How to calculate $t_p :-$
+
+1. Given in Quest$^n$
+2. max of seg. delays
+3. max of seg. delays + reg./buffer delay
+4. $\frac{1}{\text{clock rate}}$
+
+How to calculate $t_n :-$
+
+1. Given in Quest$^n$
+2. sum of all segment delays
+3. $CPI * \frac{1}{\text{clock rate}}$
+
+[MATHEMATICAL EXPRESSIONS]
+$t_p$
+$t_n$
+$\frac{1}{\text{clock rate}}$
+$CPI * \frac{1}{\text{clock rate}}$
+
+============================================================
+PAGE 11
+============================================================
+
+PAGE NUMBER: 11
+
+[PRINTED TEXT]
+Topic : Latency and Throughput
+
+[HANDWRITTEN CONTENT]
+pipeline = $t_p$
+non-pipeline = $t_n$
+
+Latency :-
+After how much time a new input is given to system
+
+$\rightarrow$ no. of operations performed per unit time
+in time $(k+n-1)t_p$, no. of operations = $n$
+in time $1 \quad —— 11 —— \quad = \frac{n}{(k+n-1)t_p}$
+Throughput $\longrightarrow$
+
+Throughput $_{(ideal)} = \frac{1}{t_p}$
+
+[MATHEMATICAL EXPRESSIONS]
+$pipeline = t_p$
+$non-pipeline = t_n$
+$\text{Throughput} = \frac{n}{(k+n-1)t_p}$
+$\text{Throughput}_{(ideal)} = \frac{1}{t_p}$
+
+============================================================
+PAGE 12
+============================================================
+
+PAGE NUMBER: 12
+
+[PRINTED TEXT]
+[NAT]
+#Q. Consider 6 segment pipeline with segment delay of segments as 120ns, 126ns, 121ns, 110ns, 118ns and 120ns respectively. The intermediate buffer delay is 5ns.
+Consider that the system is used for performing 100 tasks.
+1. What is the latency of non-pipeline system
+2. What is the latency of pipeline system
+3. What is the throughput of pipeline system
+4. What is the throughput of pipeline system in ideal case
+
+[HANDWRITTEN CONTENT]
+$t_p = 126 + 5 = 131\text{ ns} \quad\Big|\quad t_n = 120 + 126 + 121 + 110 + 118 + 120$
+$= 715\text{ ns}$
+
+$= 715\text{ ns}$
+$= 131\text{ ns}$
+$= \frac{100}{(6+100-1)131\text{ ns}} = \frac{100}{105 * 131 * 10^{-9}\text{s}}$
+$\llquad L = \frac{1}{131 * 10^{-9}\text{sec}} = 7.63 * 10^{6}\text{ per sec} \quad \simeq 7 * 10^{6}/\text{sec}$
+
+[MATHEMATICAL EXPRESSIONS]
+$t_p = 126 + 5 = 131\text{ ns}$
+$t_n = 120 + 126 + 121 + 110 + 118 + 120 = 715\text{ ns}$
+$\frac{100}{(6+100-1)131\text{ ns}} = \frac{100}{105 * 131 * 10^{-9}\text{s}}$
+$L = \frac{1}{131 * 10^{-9}\text{sec}} = 7.63 * 10^{6}\text{ per sec} \simeq 7 * 10^{6}/\text{sec}$
+
+============================================================
+PAGE 13
+============================================================
+
+PAGE NUMBER: 13
+
+[PRINTED TEXT]
+[NAT]
+#Q. The stage delays in a 5-stage pipeline are 60ns, 50ns, 55ns and 80ns. The last stage (with delay 80ns) is replaced with a functionally equivalent design involving two stages with respective delays 60ns and 35ns. The throughput increase of the pipeline is ______ percent?
+
+[HANDWRITTEN CONTENT]
+Ans = 33.33%
+4
+k = 4
+60, 50, 55, 80
+t_{p} = 80
+throughput = \frac{1}{80}
+
+k = 5
+60, 50, 55, 60, 35
+t_{p} = 60
+throughput = \frac{1}{60}
+
+% of throughput increase
+= \frac{\frac{1}{60} - \frac{1}{80}}{\frac{1}{80}} * 100%
+= 33.33%
+
+[MATHEMATICAL EXPRESSIONS]
+t_{p} = 80\text{ns}
+t_{p} = 60\text{ns}
+\text{throughput} = \frac{1}{80}
+\text{throughput} = \frac{1}{60}
+\frac{\frac{1}{60} - \frac{1}{80}}{\frac{1}{80}} \times 100\% = 33.33\%
+
+============================================================
+PAGE 14
+============================================================
+
+PAGE NUMBER: 14
+
+[PRINTED TEXT]
+[NAT]
+
+#Q. Consider a 6-stage pipeline with delays 2, 4, 3, 5, 3 and 4 [unclear] cycles. This pipeline is upgraded to a new 8-segment pipeline in which each segment delay is 2 [unclear] ns.
+1. How much time is saves using new pipeline over old one for 100 tasks?
+2. What is the speed up of new pipeline as compared to old pipeline for 100 tasks?
+
+[HANDWRITTEN CONTENT]
+3. Ideal speed up
+old
+$k = 6$
+$t_p = \max(2, 4, 3, 5, 3, 4)$
+$= 5\,ns$
+$n = 100$
+
+new
+$k = 8$
+$t_p = \max(2, 2, 2, 2, 2, 2, 2, 2)$
+$= 2\,ns$
+$n = 100$
+ns
+ns
+
+[MATHEMATICAL EXPRESSIONS]
+$k = 6$
+$t_p = \max(2, 4, 3, 5, 3, 4)$
+$t_p = 5\text{ ns}$
+$n = 100$
+$k = 8$
+$t_p = \max(2, 2, 2, 2, 2, 2, 2, 2)$
+$t_p = 2\text{ ns}$
+$n = 100$
+
+============================================================
+PAGE 15
+============================================================
+
+PAGE NUMBER: 15
+
+[PRINTED TEXT]
+(None)
+
+[HANDWRITTEN CONTENT]
+old
+time = (6 + 100 - 1) 5 ns
+= 525 ns
+
+new
+time = (8 + 100 - 1) 2
+= 214 ns
+
+1. Time saved = 525 - 214 = 311 ns
+
+2. speed up = \frac{525}{214} = 2.45
+
+3. S_{ideal} = \frac{5}{2} = 2.5
+
+[MATHEMATICAL EXPRESSIONS]
+\text{time} = (6 + 100 - 1) 5 \text{ ns}
+\text{time} = 525 \text{ ns}
+
+\text{time} = (8 + 100 - 1) 2
+\text{time} = 214 \text{ ns}
+
+1. \text{Time saved} = 525 - 214 = 311 \text{ ns}
+
+2. \text{speed up} = \frac{525}{214} = 2.45
+
+3. S_{ideal} = \frac{5}{2} = 2.5
+
+============================================================
+PAGE 16
+============================================================
+
+PAGE NUMBER: 16
+
+[PRINTED TEXT]
+None
+
+[HANDWRITTEN CONTENT]
+ex:-
+Assume a 5 stage pipeline
+
+delays:-
+$5\text{ ns}$
+$4\text{ ns}$
+$6\text{ ns}$
+$5\text{ ns}$
+$4\text{ ns}$
+
+Buffer $\Rightarrow 1\text{ ns}$
+
+for 1 operat\textsuperscript{n} pipeline time $=(k+1-1)t_p = k * t_p$
+$= 5 * 7$
+$= 35\text{ ns}$
+
+[MATHEMATICAL EXPRESSIONS]
+$\Rightarrow t_p = \max(5, 4, 6, 5, 4) + 1 = 7\text{ ns}$
+
+$t_n = 5 + 4 + 6 + 5 + 4$
+
+$= 24\text{ ns}$
+
+============================================================
+PAGE 17
+============================================================
+
+PAGE NUMBER: 17
+
+[PRINTED TEXT]
+(None)
+
+[HANDWRITTEN CONTENT]
+Note :-
+k * tp $\ge$ tn
+
+when all segments take equal delay and there is no any
+buffer or register delay then
+all segments are perfectly
+balanced
+tn = k * tp
+
+[MATHEMATICAL EXPRESSIONS]
+$k * t_p \ge t_n$
+$t_n = k * t_p$
+
+============================================================
+PAGE 18
+============================================================
+
+PAGE NUMBER: 18
+
+[PRINTED TEXT]
+Topic : Instruction Pipeline
+
+If pipeline processing is implemented on Instruction Cycle
+
+[HANDWRITTEN CONTENT]
+None
+
+[MATHEMATICAL EXPRESSIONS]
+None
+
+============================================================
+PAGE 19
+============================================================
+
+PAGE NUMBER: 19
+
+[PRINTED TEXT]
+Topic : Instruction Pipeline
+IF: Instruction Fetch
+ID: Instruction Decode & Address Calculation
+OF: Operand Fetch
+EX: Execution
+WB: Write Back
+
+[HANDWRITTEN CONTENT]
+Example:-
+
+[MATHEMATICAL EXPRESSIONS]
+None
+
+============================================================
+PAGE 20
+============================================================
+
+PAGE NUMBER: 20
+
+[PRINTED TEXT]
+2 mins Summary
+Topic Pipeline Throughput
+Topic Latency
+Topic Instruction Pipeline
+
+[HANDWRITTEN CONTENT]
+None
+
+[MATHEMATICAL EXPRESSIONS]
+None
+
+============================================================
+PAGE 21
+============================================================
+
+PAGE NUMBER: 21
+
+[PRINTED TEXT]
+Happy Learning
+THANK - YOU
+
+[HANDWRITTEN CONTENT]
+None
+
+[MATHEMATICAL EXPRESSIONS]
+None

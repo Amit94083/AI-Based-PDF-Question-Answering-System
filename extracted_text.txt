@@ -1,0 +1,422 @@
+
+
+Page 1
+cs xit Sy
+ENGINEERING|§ Sy
+COMPUTER ORGANIZATION [ff
+=
+AND ARCHITECTURE
+|
+ay
+Pipeline Processing
+wate
+tectureNo-02 YY
+N By-Vishvadeep Gothi sir
+
+Page 2
+@
+Recap of Previous Lecture
+ae
+VY
+6
+[ Topic ¢ Pipeline Processing
+[ Topic g Pipeline Cycle Time
+
+Page 3
+|
+@
+Topics to be Covered
+eee
+Ga tee
+nk) wv
+@
+K4n-1) t
+[ Topic ¢ Pipeline Throughput
+[ Topic ¢ Latency
+7
+[ Topic g Instruction Pipeline
+
+Page 4
+[NAT]
+iy)
+4
+#Q.
+The time delay of the four segments in pipeline are as shown follows:
+t, =G0)ns, t ={30)ns, = =(95)ns, and ty =45)ns.
+The interface registers delay time t,= 5 ns.
+How long would it take to process 100 tasks in the pipeline?
+A
+Oe
+(ut loo—I ) loo
+= Oe
+|
+S
+=
+[o 56° nS
+=
+
+Page 5
+iyN
+a
+Wy
+|
+.
+4
+#Q.
+| Howcan we reduce the total time about the one-half of the time calculated
+in above question?
+Oy 3 wth Leb. 1S decempased inte 23 Seymamb coith ae
+Sons,
+YS ns
+p r
+)
+nw
+J
+k =5
+ppt.
+Maes,
+Tt, = Sdv/ris
+ty =
+b Sis SENS
+= (Stloo-l) 55
+to = 30ns
+ee
+ta = sons
+n= exe)
+£32 - us hs
+
+Page 6
+ns
+are almost Couak then pipeling pore LH
+
+Page 7
+Rust”) Thee Aanrq 2 pipelines
+=
+new
+Ss same with Wey
+x, divided vdeo 2
+s} > SS
+seqmed centh bls
+s2> J27n5
+53> 9%
+Jans,
+FMS
+sy
+=> 205
+os > 80
+4. speed ub a new vipeling OW compared te old for 50 vnpu
+2
+- || EB |) —
+deal condition”)
+
+Page 8
+old
+VIR
+a
+—_
+: = S
+kag
+eae
+tp= '3 ns
+> S (kan-)tp J
+-~
+so
+n = SO
+:
+-
+a
+—
+= (6 +50 Ves
+“Urs = GC +e) =
+-
+—~
+[3
+ZO
+Ae speed Mb 7 Zs = hes
+a
+
+Page 9
+iy
+N
+[NAT]
+&
+4
+#Q.
+Consider a non-pipelined processor with a clock rate of @ gigahertz and
+average cycles per instruction of 5. The same processor is upgraded to a
+pipelined processor with five stages; but due to the internal pipeline delay,
+the clock speed is reduced toe gigahertz. Assume that there are no stalls in
+the pipeline. The speed up achieved in this pipelined processor is
+Non -pipeling
+fipeling
+time =
+= o.25NS
+K =5
+ae
+4a
+, nee ee
+25S eg ie}
+ees
+O.
+gns =e
+fe
+tn
+|.25
+3.
+> rye
+
+Page 10
+How 5
+—_ @
+whV,
+1
+=
+en
+la AQrost”
+oe
+Oe
+P] oc of S
+=
+Citeh
+1
+= :
+Re
+a
+SGPT isk
+
+Page 11
+“ue
+ayN
+“> Topic
+: Latency and Throughput
+@
+i
+No. of opera toons perfor med per unch Um
+pipelins = tp
+Bes “Usince: (han-l)tp, ot opeulions = Y)
+9
+ing
+=
+sn
+tme
+Lt
+——/|—
+|= aS =
+Pee
+ores
+Ttrevshpa
+(k +n-! Dep
+ieee
+how much Teme 2 7
+a
+In uk 's wore i
+J
+= =a
+ged
+j
+tet(ied)
+tp
+
+Page 12
+iy
+N
+|NAT]
+tp ~ 12645= 137})ns
+tr 2 heo 26
+lon) se) DOSE INS ap osn @
+=
+Fisns
+#Q.
+Consider 6 segment pipeline with segment delay of segments as 120ns,
+126ns, 121ns, 110ns, 118ns and 120ns respectively. The intermediate
+buffer delay is 5ns.
+Consider that the system is used for performing 100 tasks.
+1.
+What is the latency of non-pipeline system = #/s ns
+2.
+What is the latency of pipeline system =!3!/"S ie
+ae
+3.
+What is the throughput of pipeline system
+= (6+ 100-5 nS’ \jeewiap
+ele
+4.
+What is the throughput of pipeline system in ideal case
+e
+C
+. = i = FLIID. po.5ec
+Ria /sec
+4 |b
+“Sec
+
+Page 13
+iy
+N
+[NAT]
+Bia Se etary
+@
+ly
+#Q.
+The stage delays in a §-stage pipeline are 60ns, 50ns, 55ns and 80ns. The
+last stage (with delay 80ns)
+is replaced with a functionally equivalent
+design involving two stages with respective delays 60ns and 35ns. The
+throughput increase of the pipeline is
+percent?
+ms
+hput “incre
+k= Y
+kes
+fof Trough?
+wits
+—
+“
+$07.55 ,60
+60,50, SS,
+60,35
+ee oS
+GO
+/
+=
+(6
+ra)
+ey, Joo +/
+= £0
+tp
+= 6°
+eae
+?
+I
+‘
+Lntieee:
+nA
+pe
+thw wihPur
+= 70”
+hous
+hpu
+:
+4
+Bo
+d
+— 33.33 y
+
+Page 14
+iy
+N
+[NAT]
+&
+4
+NS
+#Q.
+Consider a 6-stage pipeline with delays 2, 4, 3, 5, 3 and 4 eyeeés. This
+pipeline is upgraded to a new 8-segment pipeline in which each segment
+delay is 2 @E “s.
+1.
+How much time is saves using new pipeline over old one for 100 tasks?
+Z
+What is the speed up of new pipeline as compared to old pipeline for 100
+tasks?
+3+ deal speed oP
+ald
+oe
+A
+fa
+re
+=F
+{ = ynax (2,4, 3,$,3,4)
+tp tots
+/
+Poo
+=sns
+“
+y= 10°
+fy save
+
+Page 15
+old
+New
+ee
+“me = (6 + (oo -I ) S AS
+Teme -(2 +/oo-l ) 2.
+=
+s2s "Ss
+=
+2IYW4 NS
+A
+“Time Sawed = S25—2)4 = 3I1 Ns
+o
+J
+= iia = 2-4US”
+2.
+Spe Ap
+214
+S
+_ cs 2S
+
+Page 16
+Coc i—
+Ayume A > stags Piper
+sns
+-
+2
+.
+-
+:
+ee
+= ts = Max (s¥s4 +4 =FNS
+6NnS
++
+as
+ty = STUPCFS FY
+= 2s
+uns
+=
+Det
+= B52
+
+Page 17
+Notk
+\.-
+xt = tr
+han abd sey
+Tle tpiol
+and Abra 1S 0 2
+at soade
+oe poh
+balanced
+
+Page 18
+4 ) Topic : Instruction Pipeline
+\WW
+If pipeline processing is implemented on Instruction Cycle
+
+Page 19
+| > ) Topic : Instruction Pipeline
+iy)
+‘s
+cq ple .-
+IF:
+Instruction Fetch
+ID:
+Instruction Decode & Address Calculation
+OF:
+Operand Fetch
+EX:
+Execution
+WB:
+Write Back
+
+Page 20
+:
+iyN
+@
+[ Topic ¢ Pipeline Throughput
+[ Topic ¢ Latency
+[
+Topic ¢ Instruction Pipeline
+
+Page 21
+@
+Happy Learning
+THANK - YOU

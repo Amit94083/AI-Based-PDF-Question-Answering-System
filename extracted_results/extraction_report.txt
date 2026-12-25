@@ -1,0 +1,10 @@
+PDF EXTRACTION REPORT
+========================================
+PDF file: sample_pdfs/pipeline_processing.pdf
+Total pages: 21
+Successful pages: 21
+Failed pages: 0
+DPI: 250
+
+FAILED PAGE DETAILS:
+No failed pages.

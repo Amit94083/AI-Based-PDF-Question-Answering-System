@@ -1,7 +1,7 @@
 
 import os
 import time
-import fitz
+import pymupdf as fitz
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -13,45 +13,34 @@ from google.genai import types
 load_dotenv()
 
 API_KEY = os.getenv("GEMINI_API_KEY")
-
-if not API_KEY:
-    raise ValueError(
-        "GEMINI_API_KEY not found in .env file!"
-    )
-
-client = genai.Client(api_key=API_KEY)
-
 MODEL_NAME = "gemini-3.5-flash-lite"
 
-PDF_PATH = "sample_pdfs/pipeline_processing.pdf"
-
-OUTPUT_FOLDER = "extracted_results"
-
-TEXT_OUTPUT = os.path.join(
-    OUTPUT_FOLDER,
-    "complete_extracted_text.txt"
-)
-
-REPORT_OUTPUT = os.path.join(
-    OUTPUT_FOLDER,
-    "extraction_report.txt"
-)
-
-# Render PDF pages at 250 DPI
 DPI = 250
-
-# Process a small batch at a time
 BATCH_SIZE = 3
+BATCH_DELAY = 3
+
+DEFAULT_PDF_PATH = "sample_pdfs/pipeline_processing.pdf"
+DEFAULT_OUTPUT_FOLDER = "extracted_results"
+
+client = None
+
+
+def get_gemini_client():
+    global client
+
+    if not API_KEY:
+        raise ValueError(
+            "GEMINI_API_KEY not found in .env file!"
+        )
+
+    if client is None:
+        client = genai.Client(api_key=API_KEY)
+
+    return client
+
 
 # ==========================================
-# 2. CREATE OUTPUT FOLDER
-# ==========================================
-
-os.makedirs(OUTPUT_FOLDER, exist_ok=True)
-
-
-# ==========================================
-# 3. GEMINI OCR FUNCTION
+# 2. GEMINI OCR FUNCTION
 # ==========================================
 
 def extract_page_with_gemini(image_bytes, page_number):
@@ -97,7 +86,9 @@ def extract_page_with_gemini(image_bytes, page_number):
     ...
     """
 
-    response = client.models.generate_content(
+    gemini = get_gemini_client()
+
+    response = gemini.models.generate_content(
         model=MODEL_NAME,
         contents=[
             prompt,
@@ -115,13 +106,12 @@ def extract_page_with_gemini(image_bytes, page_number):
 
 
 # ==========================================
-# 4. CONVERT PDF PAGE TO IMAGE
+# 3. CONVERT PDF PAGE TO IMAGE
 # ==========================================
 
 def convert_page_to_image(page):
 
     zoom = DPI / 72
-
     matrix = fitz.Matrix(zoom, zoom)
 
     pixmap = page.get_pixmap(
@@ -134,50 +124,64 @@ def convert_page_to_image(page):
 
 
 # ==========================================
-# 5. PROCESS COMPLETE PDF
+# 4. PROCESS ANY PDF
 # ==========================================
 
-def process_pdf():
+def process_pdf(
+    pdf_path,
+    output_folder=DEFAULT_OUTPUT_FOLDER,
+    progress_callback=None
+):
 
-    if not os.path.exists(PDF_PATH):
+    if not os.path.exists(pdf_path):
         raise FileNotFoundError(
-            f"PDF not found: {PDF_PATH}"
+            f"PDF not found: {pdf_path}"
         )
 
-    document = fitz.open(PDF_PATH)
+    if not pdf_path.lower().endswith(".pdf"):
+        raise ValueError("Only PDF files are supported.")
 
-    total_pages = len(document)
+    os.makedirs(output_folder, exist_ok=True)
+
+    text_output = os.path.join(
+        output_folder,
+        "extracted_text.txt"
+    )
+
+    report_output = os.path.join(
+        output_folder,
+        "extraction_report.txt"
+    )
 
     successful_pages = 0
     failed_pages = []
+    extracted_content = []
 
-    print("\n")
-    print("=" * 60)
-    print("       FULL PDF OCR EXTRACTION")
-    print("=" * 60)
+    document = fitz.open(pdf_path)
 
-    print("PDF:", PDF_PATH)
-    print("Total pages:", total_pages)
-    print("DPI:", DPI)
-    print("Batch size:", BATCH_SIZE)
+    try:
+        total_pages = len(document)
 
-    with open(
-        TEXT_OUTPUT,
-        "w",
-        encoding="utf-8"
-    ) as output_file:
+        print("\n")
+        print("=" * 60)
+        print("       FULL PDF OCR EXTRACTION")
+        print("=" * 60)
 
-        output_file.write(
+        print("PDF:", pdf_path)
+        print("Total pages:", total_pages)
+        print("DPI:", DPI)
+        print("Batch size:", BATCH_SIZE)
+
+        extracted_content.append(
             "AI-BASED PDF QUESTION ANSWERING SYSTEM\n"
         )
 
-        output_file.write(
+        extracted_content.append(
             "COMPLETE PDF EXTRACTION\n"
         )
 
-        output_file.write("=" * 60 + "\n")
+        extracted_content.append("=" * 60 + "\n")
 
-        # Process pages in batches
         for batch_start in range(
             0,
             total_pages,
@@ -207,7 +211,6 @@ def process_pdf():
                 )
 
                 try:
-
                     page = document.load_page(
                         page_index
                     )
@@ -216,26 +219,19 @@ def process_pdf():
                         page
                     )
 
-                    extracted_text = (
-                        extract_page_with_gemini(
-                            image_bytes,
-                            page_number
-                        )
+                    page_text = extract_page_with_gemini(
+                        image_bytes,
+                        page_number
                     )
 
-                    output_file.write(
+                    extracted_content.append(
                         "\n\n"
                         + "=" * 60
                         + f"\nPAGE {page_number}\n"
                         + "=" * 60
                         + "\n\n"
+                        + page_text
                     )
-
-                    output_file.write(
-                        extracted_text
-                    )
-
-                    output_file.flush()
 
                     successful_pages += 1
 
@@ -255,28 +251,45 @@ def process_pdf():
                         f"{error}"
                     )
 
-                    output_file.write(
+                    extracted_content.append(
                         f"\n\nPAGE {page_number}\n"
                         f"[EXTRACTION FAILED: {error}]\n"
                     )
 
-            # Pause between batches
+                if progress_callback:
+                    progress_callback(
+                        page_number,
+                        total_pages,
+                        f"Processed page {page_number}"
+                    )
+
             if batch_end < total_pages:
+                print("\nWaiting before next batch...")
+                time.sleep(BATCH_DELAY)
 
-                print(
-                    "\nWaiting before next batch..."
-                )
+    finally:
+        document.close()
 
-                time.sleep(3)
+    # ======================================
+    # 5. SAVE EXTRACTED TEXT
+    # ======================================
 
-    document.close()
+    complete_text = "\n".join(extracted_content)
+
+    with open(
+        text_output,
+        "w",
+        encoding="utf-8"
+    ) as output_file:
+
+        output_file.write(complete_text)
 
     # ======================================
     # 6. GENERATE EXTRACTION REPORT
     # ======================================
 
     with open(
-        REPORT_OUTPUT,
+        report_output,
         "w",
         encoding="utf-8"
     ) as report:
@@ -284,42 +297,28 @@ def process_pdf():
         report.write("PDF EXTRACTION REPORT\n")
         report.write("=" * 40 + "\n")
 
-        report.write(
-            f"PDF file: {PDF_PATH}\n"
-        )
-
-        report.write(
-            f"Total pages: {total_pages}\n"
-        )
-
+        report.write(f"PDF file: {pdf_path}\n")
+        report.write(f"Total pages: {total_pages}\n")
         report.write(
             f"Successful pages: {successful_pages}\n"
         )
-
         report.write(
             f"Failed pages: {len(failed_pages)}\n"
         )
-
-        report.write(
-            f"DPI: {DPI}\n"
-        )
+        report.write(f"DPI: {DPI}\n")
 
         report.write("\nFAILED PAGE DETAILS:\n")
 
         if failed_pages:
-
             for page_number, error in failed_pages:
-
                 report.write(
                     f"Page {page_number}: {error}\n"
                 )
-
         else:
-
             report.write("No failed pages.\n")
 
     # ======================================
-    # 7. FINAL RESULTS
+    # 7. RETURN RESULTS
     # ======================================
 
     print("\n")
@@ -332,14 +331,33 @@ def process_pdf():
     print("Failed pages:", len(failed_pages))
 
     print("\nOutput files:")
-    print(TEXT_OUTPUT)
-    print(REPORT_OUTPUT)
+    print(text_output)
+    print(report_output)
+
+    return {
+        "text": complete_text,
+        "total_pages": total_pages,
+        "successful_pages": successful_pages,
+        "failed_pages": failed_pages,
+        "text_path": text_output,
+        "report_path": report_output
+    }
 
 
 # ==========================================
-# 8. MAIN
+# 8. MAIN - TESTING
 # ==========================================
 
 if __name__ == "__main__":
 
-    process_pdf()
+    result = process_pdf(
+        pdf_path=DEFAULT_PDF_PATH,
+        output_folder=DEFAULT_OUTPUT_FOLDER
+    )
+
+    print("\nOCR TEST RESULTS")
+    print("-------------------------")
+
+    print("Total pages:", result["total_pages"])
+    print("Successful pages:", result["successful_pages"])
+    print("Failed pages:", len(result["failed_pages"]))

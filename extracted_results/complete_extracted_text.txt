@@ -16,7 +16,7 @@ COMPUTER ORGANIZATION AND ARCHITECTURE
 Pipeline Processing
 Lecture No.- 02
 By- Vishvadeep Gothi sir
-PW WALLAH
+PW WALLA
 
 [HANDWRITTEN CONTENT]
 None
@@ -55,10 +55,10 @@ Topic Latency
 Topic Instruction Pipeline
 
 [HANDWRITTEN CONTENT]
-\frac{n * t_n}{(k+n-1) t_p}
+\frac{n * t_h}{(k + n - 1) t_p}
 
 [MATHEMATICAL EXPRESSIONS]
-$$\frac{n \times t_n}{(k+n-1)t_p}$$
+\frac{n * t_h}{(k + n - 1) t_p}
 
 ============================================================
 PAGE 4
@@ -68,32 +68,30 @@ PAGE NUMBER: 4
 
 [PRINTED TEXT]
 [NAT]
-
 #Q. The time delay of the four segments in pipeline are as shown follows:
-$t_{1} = 50\text{ns}, t_{2} = 30\text{ns}, t_{3} = 95\text{ns},$ and $t_{4} = 45\text{ns}.$
-The interface registers delay time $t_{r} = 5\text{ ns}.$
-How long would it take to process 100 tasks in the pipeline?
+$t_1 = 50\text{ns}, t_2 = 30\text{ns}, t_3 = 95\text{ns}$, and $t_4 = 45\text{ns}$.
+The interface registers delay time $t_r = 5\text{ ns}$.
+How long would it take to process $100$ tasks in the pipeline?
 
 [HANDWRITTEN CONTENT]
 $t_p = 95 + 5 = 100\text{ ns}$
 $n = 100$
 $k = 4$
 
-$\text{time} = (4 + 100 - 1)\times 100$ (Note: the handwritten multiplication symbol is omitted in original writing as $(4+100-1)\text{ }100$)
+$\text{time} = (4 + 100 - 1)\text{ } 100$
 $= 10300\text{ ns}$
 
 [MATHEMATICAL EXPRESSIONS]
-$[NAT]$
-$t_{1} = 50\text{ns}$
-$t_{2} = 30\text{ns}$
-$t_{3} = 95\text{ns}$
-$t_{4} = 45\text{ns}$
-$t_{r} = 5\text{ ns}$
+$t_1 = 50\text{ ns}$
+$t_2 = 30\text{ ns}$
+$t_3 = 95\text{ ns}$
+$t_4 = 45\text{ ns}$
+$t_r = 5\text{ ns}$
 $t_p = 95 + 5 = 100\text{ ns}$
 $n = 100$
 $k = 4$
-$\text{time} = (4 + 100 - 1) 100$
-$\text{time} = 10300\text{ ns}$
+$\text{time} = (4 + 100 - 1) \times 100$
+$= 10300\text{ ns}$
 
 ============================================================
 PAGE 5
@@ -119,7 +117,7 @@ $n = 100$
 
 pipeline time
 $= (5 + 100 - 1) 55$
-$= 5720\ ns$
+$= 5720\text{ }ns$
 
 [MATHEMATICAL EXPRESSIONS]
 $t_1 = 50\text{ ns}$
@@ -130,7 +128,8 @@ $t_4 = 45\text{ ns}$
 $k = 5$
 $t_p = 50 + 5 = 55\text{ ns}$
 $n = 100$
-$(5 + 100 - 1) 55 = 5720\text{ ns}$
+$(5 + 100 - 1)55$
+$5720\text{ ns}$
 
 ============================================================
 PAGE 6
@@ -161,27 +160,22 @@ PAGE NUMBER: 7
 Quest$^n$) There are 2 pipelines
 old
 5 segments with delay
-$s1 \Rightarrow 5\text{ ns}$
-$s2 \Rightarrow 12\text{ ns}$
-$s3 \Rightarrow 9\text{ ns}$
-$s4 \Rightarrow 20\text{ ns}$
-$s5 \Rightarrow 8\text{ ns}$
+$s1 \Rightarrow 5\,\text{ns}$
+$s2 \Rightarrow 12\,\text{ns}$
+$s3 \Rightarrow 9\,\text{ns}$
+$s4 \Rightarrow 20\,\text{ns}$
+$s5 \Rightarrow 8\,\text{ns}$
 
 new
 $s4$ divided into 2
 segments with delays
-$13\text{ ns}$, $7\text{ ns}$.
+$13\,\text{ns},\,7\,\text{ns}$.
 
 1. speed up of new pipeline as compared to old, for 50 inputs
-2. ———————————————— $\parallel$ ———————————————— $\parallel$ —————— in ideal condition
+2. ____________ || ____________ || _________ in ideal condition
 
 [MATHEMATICAL EXPRESSIONS]
-$s1 \Rightarrow 5\text{ ns}$
-$s2 \Rightarrow 12\text{ ns}$
-$s3 \Rightarrow 9\text{ ns}$
-$s4 \Rightarrow 20\text{ ns}$
-$s5 \Rightarrow 8\text{ ns}$
-$13\text{ ns}, 7\text{ ns}$
+(None)
 
 ============================================================
 PAGE 8
@@ -190,7 +184,7 @@ PAGE 8
 PAGE NUMBER: 8
 
 [PRINTED TEXT]
-(None)
+None
 
 [HANDWRITTEN CONTENT]
 old
@@ -219,23 +213,10 @@ time = (6 + 50 - 1) 13
 = 1.54
 
 [MATHEMATICAL EXPRESSIONS]
-\text{old}
-k = 5
-t_{p} = 20\text{ ns}
-n = 50
-
 \text{time} = (5 + 50 - 1) 20 = 1080\text{ ns}
-
-\text{new}
-k = 6
-t_{p} = 13\text{ ns}
-n = 50
-
 \text{time} = (6 + 50 - 1) 13 = 715\text{ ns}
-
-1. \text{speed up} = \frac{1080}{715} = 1.51
-
-2. S = \frac{(k + n - 1) t_{p_{old}}}{(k + n - 1) t_{p_{new}}} = \frac{20}{13} = 1.54
+1.\ \text{speed up} = \frac{1080}{715} = 1.51
+2.\ S = \frac{(k + n - 1) t_{p_{old}}}{(k + n - 1) t_{p_{new}}} = \frac{20}{13} = 1.54
 
 ============================================================
 PAGE 9
@@ -250,20 +231,20 @@ PAGE NUMBER: 9
 
 [HANDWRITTEN CONTENT]
 Non-pipeline
-cycle time = $\frac{1}{4\text{GHz}} = 0.25\text{ ns}$
-$t_n = 5 * 0.25\text{ ns} = 1.25\text{ ns}$
+cycle time = $\frac{1}{4 \text{ GHz}} = 0.25 \text{ ns}$
+$t_n = 5 * 0.25 \text{ ns} = 1.25 \text{ ns}$
 
 Pipeline
 $k = 5$
-pipeline cycle time ($t_p$) = $\frac{1}{3\text{GHz}} = 0.33\text{ ns}$
+pipeline cycle time ($t_p$) = $\frac{1}{3 \text{ GHz}} = 0.33 \text{ ns}$
 
 $S = \frac{t_n}{t_p} = \frac{1.25}{0.33} = 3.75$
 
 [MATHEMATICAL EXPRESSIONS]
-\text{cycle time} = \frac{1}{4\text{ GHz}} = 0.25\text{ ns}
-t_n = 5 \times 0.25\text{ ns} = 1.25\text{ ns}
-k = 5
-\text{pipeline cycle time } (t_p) = \frac{1}{3\text{ GHz}} = 0.33\text{ ns}
+$\text{cycle time} = \frac{1}{4\text{GHz}} = 0.25\text{ns}$
+$t_n = 5 * 0.25\text{ns} = 1.25\text{ns}$
+$k = 5$
+\text{pipeline cycle time } (t_p) = \frac{1}{3\text{GHz}} = 0.33\text{ns}
 S = \frac{t_n}{t_p} = \frac{1.25}{0.33} = 3.75
 
 ============================================================
@@ -273,27 +254,25 @@ PAGE 10
 PAGE NUMBER: 10
 
 [PRINTED TEXT]
-(None)
+None
 
 [HANDWRITTEN CONTENT]
-How to calculate $t_p :-$
-
-1. Given in Quest$^n$
+How to calculate $t_p$ :-
+1. Given in quest^n
 2. max of seg. delays
-3. max of seg. delays + reg./buffer delay
+3. max of seg. delays + reg. / buffer delay
 4. $\frac{1}{\text{clock rate}}$
 
-How to calculate $t_n :-$
-
-1. Given in Quest$^n$
+How to calculate $t_n$ :-
+1. Given in quest^n
 2. sum of all segment delays
-3. $CPI * \frac{1}{\text{clock rate}}$
+3. $\text{CPI} * \frac{1}{\text{clock rate}}$
 
 [MATHEMATICAL EXPRESSIONS]
 $t_p$
 $t_n$
 $\frac{1}{\text{clock rate}}$
-$CPI * \frac{1}{\text{clock rate}}$
+$\text{CPI} * \frac{1}{\text{clock rate}}$
 
 ============================================================
 PAGE 11
@@ -313,16 +292,16 @@ After how much time a new input is given to system
 
 $\rightarrow$ no. of operations performed per unit time
 in time $(k+n-1)t_p$, no. of operations = $n$
-in time $1 \quad —— 11 —— \quad = \frac{n}{(k+n-1)t_p}$
-Throughput $\longrightarrow$
+in time $1$ ---||--- $= \frac{n}{(k+n-1)t_p}$
+Throughput $\rightarrow$
 
 Throughput $_{(ideal)} = \frac{1}{t_p}$
 
 [MATHEMATICAL EXPRESSIONS]
-$pipeline = t_p$
-$non-pipeline = t_n$
-$\text{Throughput} = \frac{n}{(k+n-1)t_p}$
-$\text{Throughput}_{(ideal)} = \frac{1}{t_p}$
+- pipeline = $t_p$
+- non-pipeline = $t_n$
+- Throughput $= \frac{n}{(k+n-1)t_p}$
+- Throughput $_{(ideal)} = \frac{1}{t_p}$
 
 ============================================================
 PAGE 12
@@ -334,25 +313,22 @@ PAGE NUMBER: 12
 [NAT]
 #Q. Consider 6 segment pipeline with segment delay of segments as 120ns, 126ns, 121ns, 110ns, 118ns and 120ns respectively. The intermediate buffer delay is 5ns.
 Consider that the system is used for performing 100 tasks.
-1. What is the latency of non-pipeline system
-2. What is the latency of pipeline system
-3. What is the throughput of pipeline system
-4. What is the throughput of pipeline system in ideal case
+1. What is the latency of non-pipeline system = 715ns
+2. What is the latency of pipeline system = 131ns
+3. What is the throughput of pipeline system = \frac{100}{(6+100-1)131ns} = \frac{100}{105*131*10^{-9}s}
+4. What is the throughput of pipeline system in ideal case \simeq 7*10^6/sec
+\hookrightarrow = \frac{1}{131*10^{-9}sec} = 7.63*10^6 per sec
 
 [HANDWRITTEN CONTENT]
-$t_p = 126 + 5 = 131\text{ ns} \quad\Big|\quad t_n = 120 + 126 + 121 + 110 + 118 + 120$
-$= 715\text{ ns}$
-
-$= 715\text{ ns}$
-$= 131\text{ ns}$
-$= \frac{100}{(6+100-1)131\text{ ns}} = \frac{100}{105 * 131 * 10^{-9}\text{s}}$
-$\llquad L = \frac{1}{131 * 10^{-9}\text{sec}} = 7.63 * 10^{6}\text{ per sec} \quad \simeq 7 * 10^{6}/\text{sec}$
+- $t_p = 126 + 5 = 131 ns$
+- $t_n = 120 + 126 + 121 + 110 + 118 + 120$
+- $= 715 ns$
 
 [MATHEMATICAL EXPRESSIONS]
-$t_p = 126 + 5 = 131\text{ ns}$
-$t_n = 120 + 126 + 121 + 110 + 118 + 120 = 715\text{ ns}$
-$\frac{100}{(6+100-1)131\text{ ns}} = \frac{100}{105 * 131 * 10^{-9}\text{s}}$
-$L = \frac{1}{131 * 10^{-9}\text{sec}} = 7.63 * 10^{6}\text{ per sec} \simeq 7 * 10^{6}/\text{sec}$
+- $t_p = 126 + 5 = 131\text{ ns}$
+- $t_n = 120 + 126 + 121 + 110 + 118 + 120 = 715\text{ ns}$
+- $\text{Throughput} = \frac{100}{(6 + 100 - 1)131\text{ ns}} = \frac{100}{105 * 131 * 10^{-9}\text{ s}}$
+- $\llcorner = \frac{1}{131 * 10^{-9}\text{ sec}} = 7.63 * 10^6 \text{ per sec} \simeq 7 * 10^6 / \text{sec}$
 
 ============================================================
 PAGE 13
@@ -366,27 +342,31 @@ PAGE NUMBER: 13
 
 [HANDWRITTEN CONTENT]
 Ans = 33.33%
-4
-k = 4
-60, 50, 55, 80
-t_{p} = 80
-throughput = \frac{1}{80}
+4 (written above 5)
+$k = 4$
+$60, 50, 55, 80$
+$t_p = 80$
+$\text{throughput} = \frac{1}{80}$
 
-k = 5
-60, 50, 55, 60, 35
-t_{p} = 60
-throughput = \frac{1}{60}
+$k = 5$
+$60, 50, 55, 60, 35$
+$t_p = 60$
+$\text{throughput} = \frac{1}{60}$
 
-% of throughput increase
-= \frac{\frac{1}{60} - \frac{1}{80}}{\frac{1}{80}} * 100%
-= 33.33%
+$\% \text{ of throughput increase}$
+$= \frac{\frac{1}{60} - \frac{1}{80}}{\frac{1}{80}} * 100\%$
+$= 33.33\%$
 
 [MATHEMATICAL EXPRESSIONS]
-t_{p} = 80\text{ns}
-t_{p} = 60\text{ns}
-\text{throughput} = \frac{1}{80}
-\text{throughput} = \frac{1}{60}
-\frac{\frac{1}{60} - \frac{1}{80}}{\frac{1}{80}} \times 100\% = 33.33\%
+$60\text{ns}, 50\text{ns}, 55\text{ns}, 80\text{ns}$
+$60\text{ns}, 35\text{ns}$
+$k = 4$
+$k = 5$
+$t_p = 80$
+$t_p = 60$
+$\text{throughput} = \frac{1}{80}$
+$\text{throughput} = \frac{1}{60}$
+$\frac{\frac{1}{60} - \frac{1}{80}}{\frac{1}{80}} * 100\%$
 
 ============================================================
 PAGE 14
@@ -396,8 +376,7 @@ PAGE NUMBER: 14
 
 [PRINTED TEXT]
 [NAT]
-
-#Q. Consider a 6-stage pipeline with delays 2, 4, 3, 5, 3 and 4 [unclear] cycles. This pipeline is upgraded to a new 8-segment pipeline in which each segment delay is 2 [unclear] ns.
+#Q. Consider a 6-stage pipeline with delays 2, 4, 3, 5, 3 and 4 [unclear] ns. This pipeline is upgraded to a new 8-segment pipeline in which each segment delay is 2 [unclear] ns.
 1. How much time is saves using new pipeline over old one for 100 tasks?
 2. What is the speed up of new pipeline as compared to old pipeline for 100 tasks?
 
@@ -414,8 +393,6 @@ $k = 8$
 $t_p = \max(2, 2, 2, 2, 2, 2, 2, 2)$
 $= 2\,ns$
 $n = 100$
-ns
-ns
 
 [MATHEMATICAL EXPRESSIONS]
 $k = 6$
@@ -452,17 +429,17 @@ time = (8 + 100 - 1) 2
 3. S_{ideal} = \frac{5}{2} = 2.5
 
 [MATHEMATICAL EXPRESSIONS]
-\text{time} = (6 + 100 - 1) 5 \text{ ns}
-\text{time} = 525 \text{ ns}
+\text{time} = (6 + 100 - 1) 5\text{ ns}
+\text{time} = 525\text{ ns}
 
 \text{time} = (8 + 100 - 1) 2
-\text{time} = 214 \text{ ns}
+\text{time} = 214\text{ ns}
 
-1. \text{Time saved} = 525 - 214 = 311 \text{ ns}
+\text{Time saved} = 525 - 214 = 311\text{ ns}
 
-2. \text{speed up} = \frac{525}{214} = 2.45
+\text{speed up} = \frac{525}{214} = 2.45
 
-3. S_{ideal} = \frac{5}{2} = 2.5
+S_{ideal} = \frac{5}{2} = 2.5
 
 ============================================================
 PAGE 16
@@ -471,31 +448,34 @@ PAGE 16
 PAGE NUMBER: 16
 
 [PRINTED TEXT]
-None
+(None)
 
 [HANDWRITTEN CONTENT]
 ex:-
 Assume a 5 stage pipeline
 
 delays:-
-$5\text{ ns}$
-$4\text{ ns}$
-$6\text{ ns}$
-$5\text{ ns}$
-$4\text{ ns}$
+5 ns
+4 ns
+6 ns
+5 ns
+4 ns
 
-Buffer $\Rightarrow 1\text{ ns}$
+Buffer $\Rightarrow$ 1 ns
 
-for 1 operat\textsuperscript{n} pipeline time $=(k+1-1)t_p = k * t_p$
+$\Rightarrow t_p = \max(5,4,6,5,4) + 1 = 7\text{ ns}$
+
+$t_n = 5 + 4 + 6 + 5 + 4$
+$= 24\text{ ns}$
+
+for 1 operat$^n$ pipeline time $=(k + 1 - 1)t_p = k * t_p$
 $= 5 * 7$
 $= 35\text{ ns}$
 
 [MATHEMATICAL EXPRESSIONS]
-$\Rightarrow t_p = \max(5, 4, 6, 5, 4) + 1 = 7\text{ ns}$
-
-$t_n = 5 + 4 + 6 + 5 + 4$
-
-$= 24\text{ ns}$
+$t_p = \max(5,4,6,5,4) + 1 = 7\text{ ns}$
+$t_n = 5 + 4 + 6 + 5 + 4 = 24\text{ ns}$
+$(k + 1 - 1)t_p = k * t_p = 5 * 7 = 35\text{ ns}$
 
 ============================================================
 PAGE 17
@@ -508,13 +488,8 @@ PAGE NUMBER: 17
 
 [HANDWRITTEN CONTENT]
 Note :-
-k * tp $\ge$ tn
-
-when all segments take equal delay and there is no any
-buffer or register delay then
-all segments are perfectly
-balanced
-tn = k * tp
+when all segments take equal delay and there is no any buffer or register delay then
+all segments are perfectly balanced
 
 [MATHEMATICAL EXPRESSIONS]
 $k * t_p \ge t_n$
@@ -552,7 +527,7 @@ EX: Execution
 WB: Write Back
 
 [HANDWRITTEN CONTENT]
-Example:-
+Example :-
 
 [MATHEMATICAL EXPRESSIONS]
 None
@@ -564,10 +539,10 @@ PAGE 20
 PAGE NUMBER: 20
 
 [PRINTED TEXT]
-2 mins Summary
-Topic Pipeline Throughput
-Topic Latency
-Topic Instruction Pipeline
+- 2 mins Summary
+- Topic Pipeline Throughput
+- Topic Latency
+- Topic Instruction Pipeline
 
 [HANDWRITTEN CONTENT]
 None

@@ -34,3 +34,9 @@ Thumbs.db
 
 # Private PDF documents
 sample_pdfs/*.pdf
+
+# Private uploaded PDF documents
+documents/
+
+# Generated document data, FAISS indexes, summaries and chat history
+document_data/

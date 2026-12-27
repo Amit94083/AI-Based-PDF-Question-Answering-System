@@ -200,6 +200,317 @@ def search_similar_chunks(
     return results
 
 
+def search_diverse_focused_chunks(
+    question: str,
+    concepts: list[str],
+    top_k: int = 4,
+    storage_dir: str = VECTOR_FOLDER,
+) -> list[dict]:
+    """
+    Relevance-preserving multi-concept retrieval for focused questions mentioning
+    distinct concepts (e.g., "Explain open and closed sets.").
+    Uses one batched embedding pass, overlap deduplication, and minimum relevance
+    checks so multiple concepts are represented without forcing irrelevant hits.
+    """
+    if not question or not question.strip():
+        raise ValueError("Question cannot be empty.")
+    if top_k <= 0:
+        raise ValueError("top_k must be greater than zero.")
+
+    clean_concepts = [c.strip() for c in concepts if c and c.strip()]
+    if len(clean_concepts) < 2:
+        return search_similar_chunks(question, top_k=top_k, storage_dir=storage_dir)
+
+    index, chunks = load_vector_database(storage_dir)
+    if index.ntotal == 0:
+        return []
+
+    queries = [question.strip()] + clean_concepts
+    embeddings = model.encode(queries, convert_to_numpy=True)
+    embeddings = np.asarray(embeddings, dtype=np.float32)
+    faiss.normalize_L2(embeddings)
+
+    cand_k = min(max(top_k * 5, 16), index.ntotal)
+    scores_mat, indices_mat = index.search(embeddings, cand_k)
+
+    # Track full-question score + per-concept score for every candidate chunk idx
+    pool: dict[int, dict] = {}
+    max_concept_scores: list[float] = [0.0] * len(clean_concepts)
+
+    for row_idx, (row_scores, row_indices) in enumerate(zip(scores_mat, indices_mat)):
+        for sc, idx in zip(row_scores, row_indices):
+            if idx == -1:
+                continue
+            sc_f = float(sc)
+            entry = pool.setdefault(
+                int(idx),
+                {
+                    "idx": int(idx),
+                    "page": chunks[int(idx)]["page"],
+                    "text": chunks[int(idx)]["text"],
+                    "full_score": 0.0,
+                    "concept_scores": [0.0] * len(clean_concepts),
+                },
+            )
+            if row_idx == 0:
+                entry["full_score"] = max(entry["full_score"], sc_f)
+            else:
+                c_pos = row_idx - 1
+                if sc_f > entry["concept_scores"][c_pos]:
+                    entry["concept_scores"][c_pos] = sc_f
+                if sc_f > max_concept_scores[c_pos]:
+                    max_concept_scores[c_pos] = sc_f
+
+    if not pool:
+        return []
+
+    candidates = list(pool.values())
+    max_full = max(c["full_score"] for c in candidates)
+    full_floor = max(0.22, max_full * 0.65)
+
+    # Pre-filter irrelevant candidates below sensible relevance floors
+    relevant = [
+        c for c in candidates
+        if c["full_score"] >= full_floor
+        or any(
+            c["concept_scores"][i] >= max(0.32, max_concept_scores[i] * 0.78)
+            and c["full_score"] >= max(0.18, max_full * 0.55)
+            for i in range(len(clean_concepts))
+        )
+    ]
+    if not relevant:
+        relevant = candidates
+
+    selected: list[dict] = []
+    selected_texts: list[str] = []
+    covered_concepts: set[int] = set()
+
+    # Select top_k chunks balancing overall question relevance with uncovered-concept representation
+    while len(selected) < top_k:
+        best_cand = None
+        best_utility = -1e9
+        for cand in relevant:
+            if any(s["page"] == cand["page"] and s["text"] == cand["text"] for s in selected):
+                continue
+            if _is_overlapping_chunk(cand["text"], selected_texts):
+                continue
+
+            # Identify genuinely strong uncovered concepts this chunk addresses
+            uncovered_bonus = 0.0
+            for c_idx in range(len(clean_concepts)):
+                if c_idx in covered_concepts:
+                    continue
+                c_score = cand["concept_scores"][c_idx]
+                c_floor = max(0.32, max_concept_scores[c_idx] * 0.78)
+                if c_score >= c_floor:
+                    # Prefer candidates whose semantic match on this concept actually outweighs weaker unrelated hits
+                    uncovered_bonus = max(uncovered_bonus, 0.14 + 0.10 * (c_score - c_floor))
+
+            utility = cand["full_score"] + uncovered_bonus
+            if utility > best_utility:
+                best_utility = utility
+                best_cand = cand
+
+        if best_cand is None:
+            break
+
+        for c_idx in range(len(clean_concepts)):
+            c_floor = max(0.32, max_concept_scores[c_idx] * 0.78)
+            # Mark concept covered if this chunk strongly matches it (avoid opposite-concept dominance when clearly lower than best concept score)
+            other_scores = [best_cand["concept_scores"][j] for j in range(len(clean_concepts)) if j != c_idx]
+            margin_ok = best_cand["concept_scores"][c_idx] >= (max(other_scores) - 0.025 if other_scores else 0.0)
+            if best_cand["concept_scores"][c_idx] >= c_floor and margin_ok:
+                covered_concepts.add(c_idx)
+
+        display_score = max(best_cand["full_score"], max(best_cand["concept_scores"]))
+        selected.append(
+            {
+                "page": best_cand["page"],
+                "text": best_cand["text"],
+                "score": float(display_score),
+            }
+        )
+        selected_texts.append(best_cand["text"])
+
+    # Fill remaining slots if deduplication stopped early
+    if len(selected) < top_k:
+        for cand in sorted(relevant, key=lambda c: c["full_score"], reverse=True):
+            if len(selected) >= top_k:
+                break
+            if any(s["page"] == cand["page"] and s["text"] == cand["text"] for s in selected):
+                continue
+            selected.append(
+                {
+                    "page": cand["page"],
+                    "text": cand["text"],
+                    "score": float(cand["full_score"]),
+                }
+            )
+
+    return selected
+
+
+def _normalize_words(text: str) -> set[str]:
+    """Extract normalized lowercase tokens for overlap deduplication."""
+    return {tok for tok in text.lower().split() if len(tok) > 1}
+
+
+def _is_overlapping_chunk(
+    candidate_text: str,
+    selected_texts: list[str],
+    overlap_threshold: float = 0.62,
+) -> bool:
+    """Return True if candidate_text shares substantial token overlap with an already-selected chunk."""
+    cand_norm = " ".join(candidate_text.lower().split())
+    cand_words = _normalize_words(candidate_text)
+    if not cand_words:
+        return True
+
+    for existing in selected_texts:
+        if cand_norm == " ".join(existing.lower().split()):
+            return True
+        ex_words = _normalize_words(existing)
+        if not ex_words:
+            continue
+        intersection = len(cand_words & ex_words)
+        smaller = min(len(cand_words), len(ex_words))
+        if smaller > 0 and (intersection / smaller) >= overlap_threshold:
+            return True
+    return False
+
+
+def search_document_wide_chunks(
+    queries: list[str] | str,
+    storage_dir: str = VECTOR_FOLDER,
+    max_chunks: int = 12,
+    num_buckets: int = 6,
+    min_score: float = 0.08,
+    max_context_words: int = 2200,
+    max_per_page: int = 1,
+) -> list[dict]:
+    """
+    Retrieve page-diverse, deduplicated chunks across the full page span of a PDF
+    for document-wide questions without sending the entire document to the LLM.
+    """
+    if isinstance(queries, str):
+        query_list = [queries]
+    else:
+        query_list = [q.strip() for q in queries if q and q.strip()]
+
+    if not query_list:
+        raise ValueError("At least one non-empty query is required.")
+    if max_chunks <= 0:
+        raise ValueError("max_chunks must be greater than zero.")
+
+    index, chunks = load_vector_database(storage_dir)
+    if index.ntotal == 0 or not chunks:
+        return []
+
+    query_embeddings = model.encode(query_list, convert_to_numpy=True)
+    query_embeddings = np.asarray(query_embeddings, dtype=np.float32)
+    faiss.normalize_L2(query_embeddings)
+
+    # Search broadly across the document's vector index so every page bucket is reachable
+    candidate_k = min(index.ntotal, max(2000, max_chunks * 8))
+    scores_mat, indices_mat = index.search(query_embeddings, candidate_k)
+
+    # Aggregate best similarity score per chunk index across queries
+    best_by_idx: dict[int, float] = {}
+    for q_idx in range(len(query_list)):
+        for score, idx in zip(scores_mat[q_idx], indices_mat[q_idx]):
+            if idx == -1:
+                continue
+            s_val = float(score)
+            if idx not in best_by_idx or s_val > best_by_idx[idx]:
+                best_by_idx[idx] = s_val
+
+    # Rank candidates passing relevance threshold (fallback to all if none meet min_score)
+    candidates = [
+        {
+            "idx": idx,
+            "page": int(chunks[idx]["page"]),
+            "text": chunks[idx]["text"],
+            "score": score,
+        }
+        for idx, score in best_by_idx.items()
+    ]
+    above_thresh = [c for c in candidates if c["score"] >= min_score]
+    pool = above_thresh if above_thresh else candidates
+    pool.sort(key=lambda item: item["score"], reverse=True)
+
+    if not pool:
+        return []
+
+    # Partition full document page span into balanced buckets for page diversity
+    all_pages = [int(c["page"]) for c in chunks]
+    min_page = min(all_pages)
+    max_page = max(all_pages)
+    span = max(1, max_page - min_page + 1)
+    effective_buckets = max(1, min(num_buckets, span, max_chunks))
+    bucket_size = span / effective_buckets
+
+    def _bucket_for_page(page_num: int) -> int:
+        b = int((page_num - min_page) / bucket_size)
+        return min(effective_buckets - 1, max(0, b))
+
+    selected: list[dict] = []
+    selected_indices: set[int] = set()
+    selected_texts: list[str] = []
+    page_counts: dict[int, int] = {}
+    used_words = 0
+
+    def _try_select(cand: dict) -> bool:
+        nonlocal used_words
+        if cand["idx"] in selected_indices:
+            return False
+        page_num = cand["page"]
+        if page_counts.get(page_num, 0) >= max_per_page:
+            return False
+        w_count = len(cand["text"].split())
+        if selected and used_words + w_count > max_context_words:
+            return False
+        if _is_overlapping_chunk(cand["text"], selected_texts):
+            return False
+
+        selected.append(
+            {
+                "page": page_num,
+                "text": cand["text"],
+                "score": cand["score"],
+            }
+        )
+        selected_indices.add(cand["idx"])
+        selected_texts.append(cand["text"])
+        page_counts[page_num] = page_counts.get(page_num, 0) + 1
+        used_words += w_count
+        return True
+
+    # Pass 1: Pick the best non-overlapping chunk from each page-range bucket
+    for b_id in range(effective_buckets):
+        if len(selected) >= max_chunks:
+            break
+        bucket_cands = [c for c in pool if _bucket_for_page(c["page"]) == b_id]
+        for cand in bucket_cands:
+            if _try_select(cand):
+                break
+
+    # Pass 2: Fill remaining budget by highest similarity across distinct pages
+    for cand in pool:
+        if len(selected) >= max_chunks:
+            break
+        _try_select(cand)
+
+    # Pass 3: If strict max_per_page=1 left budget unused on small PDFs, allow 2nd chunk per page
+    if len(selected) < min(max_chunks, len(pool)) and max_per_page == 1:
+        max_per_page = 2
+        for cand in pool:
+            if len(selected) >= max_chunks:
+                break
+            _try_select(cand)
+
+    return selected
+
+
 # ==========================================
 # 5. BUILD DATABASE FROM EXTRACTED TEXT
 # ==========================================

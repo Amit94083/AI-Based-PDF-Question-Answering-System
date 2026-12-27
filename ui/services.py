@@ -7,21 +7,91 @@ remain delegated to the existing backend modules.
 from __future__ import annotations
 
 import json
-import os
+import logging
+import math
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
 import pymupdf as fitz
+import requests
 import streamlit as st
 
 import ai_provider
 import document_manager
+import document_summarizer
 import embedding_generator
 import full_pdf_ocr
 import qa_engine
 import text_processor
 import vector_database
+
+
+logger = logging.getLogger("pdf_ai_assistant")
+if not logger.handlers:
+    _log_handler = logging.StreamHandler()
+    _log_handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    )
+    logger.addHandler(_log_handler)
+    logger.setLevel(logging.INFO)
+
+
+def format_friendly_error(
+    raw_error: Exception | str | None,
+    operation: str = "request",
+) -> str:
+    """
+    Map technical exceptions or provider error strings to safe, user-friendly
+    messages without exposing file paths, tracebacks, or API implementation details.
+    """
+    text = str(raw_error or "").lower()
+
+    if any(tok in text for tok in ("429", "rate limit", "503", "unavailable", "quota", "overloaded", "high demand")):
+        return (
+            f"The AI service is temporarily busy or rate-limited while processing your {operation}. "
+            "Please wait a moment and try again."
+        )
+    if any(tok in text for tok in ("api key", "401", "403", "unauthorized", "permission", "authentication")):
+        return (
+            "AI provider credentials are missing or were rejected. "
+            "Please check your API configuration in Settings or .env."
+        )
+    if any(tok in text for tok in ("timeout", "timed out", "connection", "network", "dns", "ssl")):
+        return (
+            f"A network or timeout issue interrupted your {operation}. "
+            "Please check your internet connection and try again."
+        )
+    if any(tok in text for tok in ("not found", "no such file", "filenotfound", "faiss", "chunks file", "inconsistent")):
+        return (
+            "Required document data or search index files could not be loaded. "
+            "Try reopening or re-processing the document."
+        )
+    if any(tok in text for tok in ("max_reduce_words", "oversized", "maximum depth", "stalled", "context")):
+        return (
+            "The document content could not be condensed within the configured summary size limits. "
+            "Please try regenerating or reducing batch size."
+        )
+    if isinstance(raw_error, ValueError) or "please enter" in text or "cannot be empty" in text:
+        return "The input provided could not be processed. Please review it and try again."
+
+    return (
+        f"An unexpected error occurred while processing your {operation}. "
+        "Technical details have been recorded in the application logs."
+    )
+
+
+def log_and_format_error(
+    operation: str,
+    error: Exception | str | None,
+) -> str:
+    """Log full technical error details for debugging and return a safe user message."""
+    if isinstance(error, Exception):
+        logger.exception("Error during %s: %s", operation, error)
+    else:
+        logger.error("Error during %s: %s", operation, error)
+    return format_friendly_error(error, operation=operation)
 
 
 # ==========================================
@@ -108,35 +178,80 @@ def get_backend_config() -> dict[str, Any]:
 
 
 def get_system_health() -> dict[str, Any]:
-    """Check whether LLM providers and embedding/FAISS backend are ready."""
+    """
+    Distinguish API key configuration status from verified live availability.
+    Never claims an external provider is 'Online' solely from key presence.
+    """
     has_gemini = bool(ai_provider.GEMINI_API_KEY)
     has_openrouter = bool(ai_provider.OPENROUTER_API_KEY)
-    has_llm = has_gemini or has_openrouter
+    live_map = st.session_state.get("provider_live_status", {})
+    gemini_live = live_map.get("gemini", "Not verified")
+    openrouter_live = live_map.get("openrouter", "Not verified")
 
-    if has_gemini and has_openrouter:
-        label = "All Systems Operational"
-        short_label = "Online · Gemini + OpenRouter"
+    if gemini_live == "Verified" or openrouter_live == "Verified":
+        verified_names = []
+        if gemini_live == "Verified":
+            verified_names.append("Gemini")
+        if openrouter_live == "Verified":
+            verified_names.append("OpenRouter")
+        short_label = f"Verified · {' + '.join(verified_names)}"
         healthy = True
-    elif has_gemini:
-        label = "Operational (Gemini Active)"
-        short_label = "Online · Gemini"
+    elif has_gemini and has_openrouter:
+        short_label = "Keys Configured (2)"
         healthy = True
-    elif has_openrouter:
-        label = "Operational (OpenRouter Fallback)"
-        short_label = "Online · OpenRouter"
+    elif has_gemini or has_openrouter:
+        short_label = "Key Configured (1)"
         healthy = True
     else:
-        label = "API Key Required"
-        short_label = "Setup Required"
+        short_label = "No API Keys Configured"
         healthy = False
 
     return {
         "healthy": healthy,
-        "label": label,
         "short_label": short_label,
         "has_gemini": has_gemini,
         "has_openrouter": has_openrouter,
+        "gemini_live": gemini_live,
+        "openrouter_live": openrouter_live,
     }
+
+
+def verify_provider_live_availability() -> dict[str, str]:
+    """
+    Explicitly test live API reachability when requested by the user in Settings.
+    Distinguishes configuration from verified availability.
+    """
+    results: dict[str, str] = {}
+
+    if not ai_provider.GEMINI_API_KEY:
+        results["gemini"] = "Not configured"
+    else:
+        try:
+            ai_provider.generate_with_gemini("Reply with OK.")
+            results["gemini"] = "Verified"
+        except Exception as exc:
+            logger.warning("Gemini live availability check failed: %s", exc)
+            results["gemini"] = f"Unavailable ({type(exc).__name__})"
+
+    if not ai_provider.OPENROUTER_API_KEY:
+        results["openrouter"] = "Not configured"
+    else:
+        try:
+            resp = requests.get(
+                "https://openrouter.ai/api/v1/models",
+                headers={"Authorization": f"Bearer {ai_provider.OPENROUTER_API_KEY}"},
+                timeout=8,
+            )
+            if resp.status_code == 200:
+                results["openrouter"] = "Verified"
+            else:
+                results["openrouter"] = f"HTTP {resp.status_code}"
+        except Exception as exc:
+            logger.warning("OpenRouter live availability check failed: %s", exc)
+            results["openrouter"] = f"Unavailable ({type(exc).__name__})"
+
+    st.session_state.provider_live_status = results
+    return results
 
 
 def get_dashboard_stats(
@@ -266,7 +381,7 @@ def render_pdf_page(pdf_path: str, page_number: int, zoom: float = 1.0) -> bytes
 
 
 def get_extracted_page_text(storage_dir: str, page_number: int) -> str | None:
-    """Fetch the extracted OCR text for a given page number."""
+    """Fetch the extracted OCR text for a given page number (excluding failed blocks)."""
     text_path = Path(storage_dir) / "extracted_text.txt"
     if not text_path.exists():
         return None
@@ -281,28 +396,332 @@ def get_extracted_page_text(storage_dir: str, page_number: int) -> str | None:
     return None
 
 
-def get_page_chunk_excerpts(storage_dir: str, page_numbers: list[int]) -> dict[int, str]:
-    """Read stored chunks.json to show grounded context excerpts per page."""
-    chunks_path = Path(storage_dir) / "chunks.json"
-    if not chunks_path.exists():
-        return {}
-    try:
-        with open(chunks_path, "r", encoding="utf-8") as file:
-            chunks = json.load(file)
-    except (OSError, json.JSONDecodeError):
+@st.cache_data(show_spinner=False, max_entries=32)
+def _get_failed_ocr_pages_cached(
+    storage_dir: str,
+    text_mtime: float,
+    report_mtime: float,
+) -> dict[int, str]:
+    """Return {page_number: reason} for failed OCR pages from report and extracted text."""
+    del text_mtime, report_mtime
+    base = Path(storage_dir)
+    failed: dict[int, str] = {}
+
+    report_path = base / "extraction_report.txt"
+    if report_path.exists():
+        try:
+            report_text = report_path.read_text(encoding="utf-8")
+            for match in re.finditer(
+                r"^\s*Page\s+(\d+)\s*:\s*(.+)$",
+                report_text,
+                flags=re.IGNORECASE | re.MULTILINE,
+            ):
+                failed[int(match.group(1))] = match.group(2).strip()
+        except OSError:
+            pass
+
+    text_path = base / "extracted_text.txt"
+    if text_path.exists():
+        try:
+            raw_text = text_path.read_text(encoding="utf-8")
+            failed.update(text_processor.extract_failed_pages(raw_text))
+        except OSError:
+            pass
+
+    return failed
+
+
+def get_failed_ocr_pages(storage_dir: str) -> dict[int, str]:
+    """Return failed OCR pages for `storage_dir` using mtime-busted cache."""
+    base = Path(storage_dir)
+    text_path = base / "extracted_text.txt"
+    report_path = base / "extraction_report.txt"
+    text_mtime = text_path.stat().st_mtime if text_path.exists() else 0.0
+    report_mtime = report_path.stat().st_mtime if report_path.exists() else 0.0
+    return dict(_get_failed_ocr_pages_cached(str(base), text_mtime, report_mtime))
+
+
+def get_page_chunk_excerpts(
+    storage_dir: str,
+    page_numbers: list[int],
+    query: str | None = None,
+    sources: list[dict[str, Any]] | None = None,
+) -> dict[int, str]:
+    """
+    Return grounded context excerpts per page, preferring:
+    1. Exact winning-chunk excerpt stored on `sources` (when available),
+    2. Highest-scoring FAISS match on each page for `query` (when query & index exist),
+    3. Sensible fallback to the first stored chunk on that page in chunks.json.
+    """
+    if not page_numbers:
         return {}
 
     wanted = set(page_numbers)
     excerpts: dict[int, str] = {}
-    for chunk in chunks:
-        page = chunk.get("page")
-        if page in wanted and page not in excerpts:
-            text = chunk.get("text", "").strip()
-            excerpts[page] = text[:320] + ("..." if len(text) > 320 else "")
+
+    def _preview(text: str) -> str:
+        clean = text.strip()
+        return clean[:320] + ("..." if len(clean) > 320 else "")
+
+    # 1. Reuse stored excerpt from exact winning FAISS hit if provided
+    if sources:
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            p = src.get("page")
+            ex = str(src.get("excerpt") or "").strip()
+            if p in wanted and p not in excerpts and ex:
+                excerpts[p] = _preview(ex)
+
+    remaining = wanted - set(excerpts.keys())
+    if not remaining:
+        return excerpts
+
+    chunks_path = Path(storage_dir) / "chunks.json"
+    if not chunks_path.exists():
+        return excerpts
+    try:
+        with open(chunks_path, "r", encoding="utf-8") as file:
+            chunks = json.load(file)
+    except (OSError, json.JSONDecodeError):
+        return excerpts
+
+    # 2. If query is available, pick highest-scoring FAISS chunk on each remaining page
+    clean_query = (query or "").strip()
+    if clean_query and chunks:
+        try:
+            ranked_hits = vector_database.search_similar_chunks(
+                clean_query,
+                top_k=len(chunks),
+                storage_dir=storage_dir,
+            )
+            for hit in ranked_hits:
+                p = hit.get("page")
+                if p in remaining and p not in excerpts:
+                    txt = str(hit.get("text") or "").strip()
+                    if txt:
+                        excerpts[p] = _preview(txt)
+            remaining = wanted - set(excerpts.keys())
+        except Exception as exc:
+            logger.debug("Query-ranked excerpt lookup skipped (%s): %s", storage_dir, exc)
+
+    # 3. Fallback: first chunk in chunks.json per remaining page (no fabricated scores)
+    if remaining:
+        for chunk in chunks:
+            page = chunk.get("page")
+            if page in remaining and page not in excerpts:
+                txt = str(chunk.get("text") or "").strip()
+                if txt:
+                    excerpts[page] = _preview(txt)
+
     return excerpts
+
+
+def safe_page_number(value: Any, total_pages: int) -> int | None:
+    """Validate and return an integer page number within [1, total_pages], or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        if isinstance(value, float):
+            if not math.isfinite(value) or not value.is_integer():
+                return None
+            page_num = int(value)
+        else:
+            page_num = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+    upper = max(1, int(total_pages))
+    if 1 <= page_num <= upper:
+        return page_num
+    return None
+
+
+def safe_similarity_pct(score: Any) -> int | None:
+    """Convert a similarity score to an integer percentage constrained to [0, 100]."""
+    if score is None or isinstance(score, bool):
+        return None
+    try:
+        val = float(score)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    clamped = max(0.0, min(1.0, val))
+    return int(round(clamped * 100))
+
+
+def normalize_source_references(
+    sources: list[dict[str, Any]] | None,
+    total_pages: int,
+    current_document_id: str | None = None,
+    conversation_document_id: str | None = None,
+    failed_pages: set[int] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Validate source references against [1, total_pages], verify document_id when
+    checking against an open document, exclude failed OCR pages, constrain
+    retrieved similarity scores to [0, 100], and deduplicate pages.
+    """
+    if not sources:
+        return []
+
+    curr_doc = str(current_document_id).strip() if current_document_id else None
+    conv_doc = str(conversation_document_id).strip() if conversation_document_id else None
+    if curr_doc and conv_doc and conv_doc != curr_doc:
+        logger.warning(
+            "Rejecting sources from mismatched conversation document %s (open document=%s)",
+            conv_doc,
+            curr_doc,
+        )
+        return []
+
+    blocked_pages = set(failed_pages or ())
+    seen_pages: set[int] = set()
+    valid: list[dict[str, Any]] = []
+
+    for item in sources:
+        if not isinstance(item, dict):
+            continue
+
+        page_num = safe_page_number(item.get("page"), total_pages)
+        if page_num is None:
+            logger.warning(
+                "Ignoring invalid source page %r (total_pages=%s)",
+                item.get("page"),
+                total_pages,
+            )
+            continue
+
+        if page_num in blocked_pages:
+            logger.warning("Excluding failed OCR page %s from source references", page_num)
+            continue
+
+        raw_src_doc = item.get("document_id")
+        src_doc = str(raw_src_doc).strip() if raw_src_doc is not None and str(raw_src_doc).strip() else None
+
+        if src_doc is not None:
+            if curr_doc and src_doc != curr_doc:
+                logger.warning(
+                    "Rejecting cross-document citation for page %s (source document_id=%s, open=%s)",
+                    page_num,
+                    src_doc,
+                    curr_doc,
+                )
+                continue
+            if conv_doc and src_doc != conv_doc:
+                logger.warning(
+                    "Rejecting source page %s mismatched with conversation document_id=%s",
+                    page_num,
+                    conv_doc,
+                )
+                continue
+        elif curr_doc:
+            # Do NOT silently associate an unattached legacy source lacking document_id with an open document.
+            # Allow display ONLY when rendered inside an existing saved conversation already bound to curr_doc.
+            if not conv_doc or conv_doc != curr_doc:
+                logger.warning(
+                    "Rejecting legacy source page %s missing document_id for open document %s",
+                    page_num,
+                    curr_doc,
+                )
+                continue
+
+        if page_num in seen_pages:
+            continue
+        seen_pages.add(page_num)
+
+        src_type = item.get("source_type")
+        if src_type == "summary":
+            pct = None
+            raw_score = None
+        else:
+            raw_score = item.get("score")
+            pct = safe_similarity_pct(raw_score)
+
+        normalized: dict[str, Any] = {
+            "page": page_num,
+            "score_pct": pct,
+            "raw_score": raw_score,
+        }
+        if src_doc is not None:
+            normalized["document_id"] = src_doc
+        if src_type is not None:
+            normalized["source_type"] = src_type
+        if item.get("excerpt"):
+            normalized["excerpt"] = str(item["excerpt"])
+        valid.append(normalized)
+
+    return valid
 
 
 def check_document_index_exists(storage_dir: str) -> bool:
     """Verify whether FAISS index and chunks file exist for a document."""
     base = Path(storage_dir)
     return (base / "index.faiss").exists() and (base / "chunks.json").exists()
+
+
+# ==========================================
+# FULL-DOCUMENT SUMMARIZATION WRAPPERS
+# ==========================================
+
+def inspect_document_coverage(
+    storage_dir: str,
+    pdf_path: str | None = None,
+) -> dict[str, Any]:
+    """Return page coverage, word count, and failed/empty page diagnostics."""
+    return document_summarizer.load_document_pages(
+        storage_dir=storage_dir,
+        pdf_path=pdf_path,
+    )
+
+
+def get_cached_document_summary(storage_dir: str) -> dict[str, Any] | None:
+    """Load persisted full-document summary cache if available."""
+    return document_summarizer.load_cached_summary(storage_dir)
+
+
+def run_full_document_summary(
+    storage_dir: str,
+    pdf_path: str | None = None,
+    force_refresh: bool = False,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Execute hierarchical Map-Reduce full-document summarization."""
+    return document_summarizer.summarize_document(
+        storage_dir=storage_dir,
+        pdf_path=pdf_path,
+        force_refresh=force_refresh,
+        progress_callback=progress_callback,
+    )
+
+
+def extract_cited_pages(
+    summary_text: str,
+    max_page: int,
+    failed_pages: set[int] | None = None,
+) -> list[int]:
+    """Extract sorted unique valid PDF page anchors referenced in summary text."""
+    if not summary_text:
+        return []
+    blocked = set(failed_pages or ())
+    found: set[int] = set()
+    for match in re.finditer(
+        r"\bPages?\s+([0-9][0-9,\s–\-and]*)",
+        summary_text,
+        flags=re.IGNORECASE,
+    ):
+        span = match.group(1)
+        for part in re.finditer(r"(\d+)(?:\s*[–\-]\s*(\d+))?", span):
+            start_p = int(part.group(1))
+            if part.group(2):
+                end_p = int(part.group(2))
+                if start_p == 1 and end_p >= max_page:
+                    continue
+                if 1 <= start_p <= max_page and start_p not in blocked:
+                    found.add(start_p)
+                if 1 <= end_p <= max_page and end_p not in blocked:
+                    found.add(end_p)
+            elif 1 <= start_p <= max_page and start_p not in blocked:
+                found.add(start_p)
+    return sorted(found)

@@ -16,10 +16,19 @@ from ui.components.common import render_empty_state
 from ui.services import (
     ask_document_question,
     check_document_index_exists,
+    extract_cited_pages,
     format_file_size,
+    format_friendly_error,
+    get_cached_document_summary,
     get_extracted_page_text,
+    get_failed_ocr_pages,
     get_page_chunk_excerpts,
+    inspect_document_coverage,
+    log_and_format_error,
+    normalize_source_references,
     render_pdf_page,
+    run_full_document_summary,
+    safe_page_number,
 )
 from ui.state import (
     SUGGESTED_QUESTIONS,
@@ -28,6 +37,8 @@ from ui.state import (
     create_conversation,
     get_active_conversation,
     get_conversations_sorted,
+    navigate_to_citation_page,
+    open_conversation,
     open_document_workspace,
     set_viewer_page,
 )
@@ -149,85 +160,89 @@ def _render_pdf_viewer_column(doc: dict[str, Any]) -> None:
         """
     )
 
-    # Toolbar: Page navigation + Zoom controls + View mode
-    t1, t2, t3, t4, t5, t6 = st.columns([0.9, 1.3, 0.9, 0.75, 0.85, 0.75], vertical_alignment="center")
+    # Responsive Toolbar: Navigation group + Zoom group
+    with st.container(key="ws_pdf_toolbar"):
+        nav_group, zoom_group = st.columns([1.45, 1.0], gap="small", vertical_alignment="center")
+        with nav_group:
+            t1, t2, t3 = st.columns([0.9, 1.2, 0.9], vertical_alignment="center")
+            with t1:
+                st.button(
+                    "Prev",
+                    icon=":material/chevron_left:",
+                    disabled=(current_page <= 1),
+                    width="stretch",
+                    key=f"pdf_prev_{doc_id}",
+                    on_click=set_viewer_page,
+                    args=(doc_id, current_page - 1, total_pages),
+                )
 
-    with t1:
-        st.button(
-            "Prev",
-            icon=":material/chevron_left:",
-            disabled=(current_page <= 1),
-            width="stretch",
-            key=f"pdf_prev_{doc_id}",
-            on_click=set_viewer_page,
-            args=(doc_id, current_page - 1, total_pages),
-        )
+            with t2:
+                page_input_key = f"pdf_page_num_{doc_id}"
+                if st.session_state.get(page_input_key) != current_page:
+                    st.session_state[page_input_key] = current_page
 
-    with t2:
-        page_input_key = f"pdf_page_num_{doc_id}"
-        if page_input_key not in st.session_state:
-            st.session_state[page_input_key] = current_page
+                def _on_page_input_change() -> None:
+                    val = int(st.session_state.get(page_input_key, current_page))
+                    set_viewer_page(doc_id, val, total_pages)
 
-        def _on_page_input_change() -> None:
-            val = int(st.session_state.get(page_input_key, current_page))
-            set_viewer_page(doc_id, val, total_pages)
+                st.number_input(
+                    "Page",
+                    min_value=1,
+                    max_value=total_pages,
+                    step=1,
+                    label_visibility="collapsed",
+                    key=page_input_key,
+                    on_change=_on_page_input_change,
+                    help=f"Page {current_page} of {total_pages}",
+                )
 
-        st.number_input(
-            "Page",
-            min_value=1,
-            max_value=total_pages,
-            step=1,
-            label_visibility="collapsed",
-            key=page_input_key,
-            on_change=_on_page_input_change,
-            help=f"Page {current_page} of {total_pages}",
-        )
+            with t3:
+                st.button(
+                    "Next",
+                    icon=":material/chevron_right:",
+                    icon_position="right",
+                    disabled=(current_page >= total_pages),
+                    width="stretch",
+                    key=f"pdf_next_{doc_id}",
+                    on_click=set_viewer_page,
+                    args=(doc_id, current_page + 1, total_pages),
+                )
 
-    with t3:
-        st.button(
-            "Next",
-            icon=":material/chevron_right:",
-            icon_position="right",
-            disabled=(current_page >= total_pages),
-            width="stretch",
-            key=f"pdf_next_{doc_id}",
-            on_click=set_viewer_page,
-            args=(doc_id, current_page + 1, total_pages),
-        )
+        zoom_idx = ZOOM_LEVELS.index(zoom)
 
-    zoom_idx = ZOOM_LEVELS.index(zoom)
+        with zoom_group:
+            t4, t5, t6 = st.columns([0.85, 0.9, 0.85], vertical_alignment="center")
+            with t4:
+                if st.button(
+                    "",
+                    icon=":material/zoom_out:",
+                    disabled=(zoom_idx <= 0),
+                    width="stretch",
+                    key=f"pdf_zout_{doc_id}",
+                    help="Zoom out",
+                ):
+                    st.session_state.viewer_zoom = ZOOM_LEVELS[zoom_idx - 1]
+                    st.rerun()
 
-    with t4:
-        if st.button(
-            "",
-            icon=":material/zoom_out:",
-            disabled=(zoom_idx <= 0),
-            width="stretch",
-            key=f"pdf_zout_{doc_id}",
-            help="Zoom out",
-        ):
-            st.session_state.viewer_zoom = ZOOM_LEVELS[zoom_idx - 1]
-            st.rerun()
+            with t5:
+                st.html(
+                    f'<div style="text-align:center;font-size:0.79rem;font-weight:600;color:#475569;">'
+                    f"{int(zoom * 100)}%</div>"
+                )
 
-    with t5:
-        st.html(
-            f'<div style="text-align:center;font-size:0.79rem;font-weight:600;color:#475569;">'
-            f"{int(zoom * 100)}%</div>"
-        )
+            with t6:
+                if st.button(
+                    "",
+                    icon=":material/zoom_in:",
+                    disabled=(zoom_idx >= len(ZOOM_LEVELS) - 1),
+                    width="stretch",
+                    key=f"pdf_zin_{doc_id}",
+                    help="Zoom in",
+                ):
+                    st.session_state.viewer_zoom = ZOOM_LEVELS[zoom_idx + 1]
+                    st.rerun()
 
-    with t6:
-        if st.button(
-            "",
-            icon=":material/zoom_in:",
-            disabled=(zoom_idx >= len(ZOOM_LEVELS) - 1),
-            width="stretch",
-            key=f"pdf_zin_{doc_id}",
-            help="Zoom in",
-        ):
-            st.session_state.viewer_zoom = ZOOM_LEVELS[zoom_idx + 1]
-            st.rerun()
-
-    mode_col1, mode_col2 = st.columns([2.2, 1.3], vertical_alignment="center")
+    mode_col1, mode_col2 = st.columns([2.0, 1.4], vertical_alignment="center")
     with mode_col1:
         st.caption(f"Viewing Page {current_page} of {total_pages}")
     with mode_col2:
@@ -242,8 +257,8 @@ def _render_pdf_viewer_column(doc: dict[str, Any]) -> None:
         if view_mode:
             st.session_state.viewer_mode = "pdf" if view_mode == "PDF" else "text"
 
-    # Scrollable PDF Viewport
-    with st.container(height=580, border=True):
+    # Scrollable PDF Viewport (adaptive height via .st-key-ws_pdf_viewport)
+    with st.container(key="ws_pdf_viewport", height=560, border=True):
         if st.session_state.get("viewer_mode", "pdf") == "pdf":
             png_bytes = render_pdf_page(doc.get("pdf_path", ""), current_page, zoom=zoom)
             if png_bytes:
@@ -252,8 +267,14 @@ def _render_pdf_viewer_column(doc: dict[str, Any]) -> None:
             else:
                 st.warning("PDF file could not be loaded from disk.")
         else:
-            extracted = get_extracted_page_text(doc.get("storage_dir", ""), current_page)
-            if extracted:
+            storage_dir = doc.get("storage_dir", "")
+            failed_map = get_failed_ocr_pages(storage_dir)
+            extracted = get_extracted_page_text(storage_dir, current_page)
+            if current_page in failed_map:
+                st.warning(
+                    f"Page {current_page} failed OCR extraction and is unavailable in OCR Text view."
+                )
+            elif extracted:
                 st.markdown(f"**Extracted Content — Page {current_page}**")
                 st.text(extracted)
             else:
@@ -264,10 +285,12 @@ def _process_user_question(
     question_text: str,
     doc: dict[str, Any],
     conv: dict[str, Any],
+    append_user: bool = True,
 ) -> None:
-    """Append user question, invoke qa_engine, and store assistant reply."""
+    """Optionally append user question, invoke qa_engine, and store assistant reply or error."""
     conv_id = conv["id"]
-    append_message(conv_id, "user", question_text)
+    if append_user:
+        append_message(conv_id, "user", question_text)
     top_k = int(st.session_state.get("retrieval_top_k", 4))
 
     try:
@@ -276,25 +299,407 @@ def _process_user_question(
             storage_dir=doc["storage_dir"],
             top_k=top_k,
         )
+        provider_used = result.get("provider")
+        if provider_used:
+            live_map = st.session_state.setdefault("provider_live_status", {})
+            live_map[provider_used.lower()] = "Verified"
+
         append_message(
             conv_id,
             role="assistant",
             content=result.get("answer", ""),
             sources=result.get("sources", []),
-            provider=result.get("provider"),
+            provider=provider_used,
+            is_error=False,
         )
     except Exception as exc:
+        friendly_msg = log_and_format_error("question answering", exc)
         append_message(
             conv_id,
             role="assistant",
-            content=f"I encountered an error while generating an answer: {exc}",
+            content=friendly_msg,
             sources=[],
             provider=None,
+            is_error=True,
         )
 
 
+def _render_full_summary_panel(doc: dict[str, Any]) -> None:
+    """Render the dedicated Map-Reduce Full-Document Summary view inside the Right Panel."""
+    doc_id = doc["document_id"]
+    storage_dir = doc.get("storage_dir", "")
+    pdf_path = doc.get("pdf_path")
+    total_pages = max(1, int(doc.get("total_pages", 1)))
+
+    try:
+        coverage = inspect_document_coverage(storage_dir, pdf_path=pdf_path)
+    except Exception as exc:
+        st.error(log_and_format_error("document coverage check", exc))
+        return
+
+    actual_total = coverage["actual_total_pages"]
+    covered_count = len(coverage["covered_page_numbers"])
+    failed_ocr = coverage["failed_pages"]
+    empty_pages = coverage["empty_pages"]
+
+    cached = get_cached_document_summary(storage_dir)
+    cache_status = cached.get("status") if cached else None
+    is_partial = bool(cached and cache_status == "partial")
+    is_reduce_failed = bool(cached and cache_status == "reduce_failed")
+    is_mapping_done = bool(cached and cache_status in ("mapping_done", "mapping_completed"))
+    is_completed = bool(cached and cache_status == "completed" and cached.get("final_summary"))
+
+    # Coverage Banner
+    cov_pill_cls = "status-pill-success" if coverage["coverage_complete"] else "status-pill-warn"
+    cov_pill_txt = (
+        f"{covered_count}/{actual_total} pages ready"
+        if coverage["coverage_complete"]
+        else f"{covered_count}/{actual_total} pages available"
+    )
+
+    st.html(
+        f"""
+        <div class="saas-card" style="padding:0.85rem 1rem;margin-bottom:0.65rem;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <div>
+                    <div style="font-weight:600;font-size:0.9rem;color:#111827;">
+                        Map-Reduce Full-Document Summarization
+                    </div>
+                    <div style="font-size:0.76rem;color:#64748B;">
+                        Source: {html.escape(coverage['source_mode'])} · {coverage['total_words']:,} extracted words · No OCR re-run
+                    </div>
+                </div>
+                <span class="status-pill {cov_pill_cls}">{html.escape(cov_pill_txt)}</span>
+            </div>
+        </div>
+        """
+    )
+
+    if failed_ocr or empty_pages:
+        parts = []
+        if failed_ocr:
+            failed_nums = ", ".join(str(item["page"]) for item in failed_ocr)
+            parts.append(f"OCR failed on {len(failed_ocr)} page(s): Page(s) {failed_nums}")
+        if empty_pages:
+            empty_nums = ", ".join(str(p) for p in empty_pages)
+            parts.append(f"Empty extracted text on Page(s) {empty_nums}")
+        st.warning(
+            "Incomplete page text detected: "
+            + "; ".join(parts)
+            + ". These missing pages are excluded rather than fabricated."
+        )
+
+    # Action bar
+    act_c1, act_c2 = st.columns([2.2, 1.4], vertical_alignment="center")
+    with act_c1:
+        if is_reduce_failed or is_mapping_done:
+            tot_b = cached.get("total_batches", 0)
+            btn_label = (
+                f"Retry Final Reduction ({tot_b}/{tot_b} batches saved)"
+                if is_reduce_failed
+                else f"Run Final Reduction ({tot_b}/{tot_b} batches saved)"
+            )
+            if st.button(
+                btn_label,
+                type="primary",
+                icon=":material/replay:",
+                width="stretch",
+                key=f"retry_reduce_sum_{doc_id}",
+                help="All Map batches are saved. Run only the hierarchical reduction stage.",
+            ):
+                st.session_state.trigger_full_summary = True
+                st.session_state.force_refresh_summary = False
+        elif is_partial:
+            done_b = cached.get("completed_batches", 0)
+            tot_b = cached.get("total_batches", 0)
+            if st.button(
+                f"Resume Summarization ({done_b}/{tot_b} batches)",
+                type="primary",
+                icon=":material/play_arrow:",
+                width="stretch",
+                key=f"resume_sum_{doc_id}",
+            ):
+                st.session_state.trigger_full_summary = True
+                st.session_state.force_refresh_summary = False
+        elif not is_completed:
+            if st.button(
+                "Summarize Entire Document",
+                type="primary",
+                icon=":material/summarize:",
+                width="stretch",
+                key=f"start_sum_{doc_id}",
+            ):
+                st.session_state.trigger_full_summary = True
+                st.session_state.force_refresh_summary = False
+        else:
+            st.caption(
+                f"Cached summary ready ({cached.get('summarized_pages_count', covered_count)}/{actual_total} pages across {cached.get('total_batches', 0)} batches)."
+            )
+
+    with act_c2:
+        if is_completed or is_partial or is_reduce_failed or is_mapping_done:
+            if st.button(
+                "Regenerate",
+                type="secondary",
+                icon=":material/refresh:",
+                width="stretch",
+                key=f"regen_sum_{doc_id}",
+                help="Re-run Map-Reduce summarization from scratch",
+            ):
+                st.session_state.trigger_full_summary = True
+                st.session_state.force_refresh_summary = True
+
+    # Run Map-Reduce Pipeline if triggered
+    should_run_summary = bool(st.session_state.get("trigger_full_summary", False))
+    st.session_state.trigger_full_summary = False
+    if should_run_summary:
+        force_refresh = bool(st.session_state.get("force_refresh_summary", False))
+        st.session_state.force_refresh_summary = False
+        progress_bar = st.progress(0.0)
+        status_slot = st.empty()
+        metrics_slot = st.empty()
+
+        def on_sum_progress(info: dict[str, Any]) -> None:
+            stage = info.get("stage", "map")
+            tot_b = max(1, int(info.get("total_batches", 1)))
+            done_b = int(info.get("completed_batches", 0))
+            pages_done = int(info.get("pages_processed", 0))
+            pages_tot = int(info.get("total_pages", actual_total))
+
+            if stage == "map":
+                ratio = min(0.78, (done_b / tot_b) * 0.78)
+                stage_prefix = "Mapping"
+            elif stage == "mapping_completed":
+                ratio = 0.80
+                stage_prefix = "Mapping Completed"
+            elif stage == "reduce_intermediate":
+                ratio = 0.88
+                stage_prefix = "Reduction In Progress"
+            else:
+                ratio = 0.95
+                stage_prefix = "Reduction In Progress"
+
+            progress_bar.progress(ratio)
+            status_slot.info(info.get("message", f"{stage_prefix}..."))
+            metrics_slot.caption(
+                f"Stage: {stage_prefix} · Pages processed: {pages_done}/{pages_tot} · Batches summarized: {done_b}/{tot_b}"
+            )
+
+        try:
+            with st.spinner("Running hierarchical Map-Reduce summarization..."):
+                result = run_full_document_summary(
+                    storage_dir=storage_dir,
+                    pdf_path=pdf_path,
+                    force_refresh=force_refresh,
+                    progress_callback=on_sum_progress,
+                )
+            res_status = result.get("status")
+            tot_b = max(1, int(result.get("total_batches", 1)))
+            done_b = int(result.get("completed_batches", 0))
+            pages_done = int(result.get("summarized_pages_count", 0))
+            pages_tot = int(result.get("actual_total_pages", actual_total))
+
+            provider_used = result.get("final_provider")
+            if provider_used:
+                live_map = st.session_state.setdefault("provider_live_status", {})
+                live_map[provider_used.lower()] = "Verified"
+
+            cached = result
+            if res_status == "completed" and result.get("final_summary"):
+                progress_bar.progress(1.0)
+                status_slot.empty()
+                metrics_slot.empty()
+                st.toast("Final summary completed and saved.", icon=":material/check_circle:")
+            elif res_status == "reduce_failed":
+                progress_bar.progress(0.85)
+                friendly_reduce = log_and_format_error(
+                    "summary reduction",
+                    result.get("reduce_error"),
+                )
+                status_slot.error(
+                    f"{friendly_reduce} Completed batch summaries are preserved so you can retry reduction."
+                )
+                metrics_slot.caption(
+                    f"Pages mapped: {pages_done}/{pages_tot} · Batches saved: {done_b}/{tot_b} · Reduction failed"
+                )
+            elif res_status == "partial":
+                partial_ratio = min(0.85, max(0.0, (done_b / tot_b) * 0.85))
+                progress_bar.progress(partial_ratio)
+                failed_cnt = len(result.get("failed_batches") or [])
+                status_slot.warning(
+                    f"Partial completion: {done_b}/{tot_b} batches completed ({failed_cnt} failed). "
+                    "Progress has been saved so you can resume."
+                )
+                metrics_slot.caption(
+                    f"Pages processed: {pages_done}/{pages_tot} · Batches summarized: {done_b}/{tot_b}"
+                )
+            else:
+                partial_ratio = min(0.85, max(0.0, (done_b / tot_b) * 0.85))
+                progress_bar.progress(partial_ratio)
+                status_slot.warning(f"Summarization finished with status: {res_status or 'unknown'}.")
+                metrics_slot.caption(
+                    f"Pages processed: {pages_done}/{pages_tot} · Batches summarized: {done_b}/{tot_b}"
+                )
+        except Exception as exc:
+            progress_bar.empty()
+            status_slot.empty()
+            metrics_slot.empty()
+            st.error(log_and_format_error("document summarization", exc))
+            cached = get_cached_document_summary(storage_dir)
+
+    # Display summary results (completed or partial)
+    with st.container(key="ws_summary_stream", height=510, border=True):
+        if not cached:
+            st.html(
+                """
+                <div class="empty-state" style="padding:2rem 1.2rem;">
+                    <div class="empty-state-icon" style="margin-bottom:0.65rem;">
+                        <span style="font-weight:700;font-size:1rem;">AI</span>
+                    </div>
+                    <h3>Full-Document Map-Reduce Summary</h3>
+                    <p>Click <strong>Summarize Entire Document</strong> above to process every extracted page in word-bounded batches and synthesize a structured 9-section summary with page references.</p>
+                </div>
+                """
+            )
+            return
+
+        # Summary Metrics Strip
+        sum_pages = cached.get("summarized_pages_count", 0)
+        tot_pages_doc = cached.get("actual_total_pages", actual_total)
+        done_batches = cached.get("completed_batches", 0)
+        tot_batches = cached.get("total_batches", 0)
+        status_raw = str(cached.get("status", "unknown"))
+        if status_raw == "completed" and cached.get("final_summary"):
+            status_label = "Final Summary Completed"
+            status_pill_html = '<span class="status-pill status-pill-success">Final Summary Completed</span>'
+        elif status_raw in ("mapping_done", "mapping_completed"):
+            status_label = "Mapping Completed"
+            status_pill_html = '<span class="status-pill status-pill-accent">Mapping Completed (Pending Reduction)</span>'
+        elif status_raw == "partial":
+            status_label = "Partial"
+            status_pill_html = '<span class="status-pill status-pill-warn">Partial (Batch Failures)</span>'
+        elif status_raw == "reduce_failed":
+            status_label = "Reduction Failed"
+            status_pill_html = (
+                '<span class="status-pill" style="background:rgba(239,68,68,0.12);color:#DC2626;">'
+                "Reduction Failed</span>"
+            )
+        else:
+            status_label = status_raw.capitalize()
+            status_pill_html = f'<span class="status-pill status-pill-muted">{html.escape(status_label)}</span>'
+
+        cache_tag = "Cached" if cached.get("from_cache") else (cached.get("final_provider") or "Checkpoint Saved")
+
+        st.html(
+            f'<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.5rem;">'
+            f'{status_pill_html}'
+            f'<span style="font-size:0.75rem;color:#64748B;">{html.escape(cache_tag)}</span>'
+            f'</div>'
+        )
+
+        m1, m2, m3 = st.columns(3)
+        with m1:
+            st.metric("Pages Processed", f"{sum_pages} / {tot_pages_doc}")
+        with m2:
+            st.metric("Batches Summarized", f"{done_batches} / {tot_batches}")
+        with m3:
+            st.metric("Pipeline State", status_label)
+
+        # Report reduction-stage failure explicitly while preserving batch summaries
+        if status_raw == "reduce_failed":
+            friendly_reduce = format_friendly_error(
+                cached.get("reduce_error"),
+                operation="summary reduction",
+            )
+            st.error(
+                f"Reduction Stage Failed: {friendly_reduce} "
+                f"All {done_batches}/{tot_batches} completed batch summaries remain safely cached below."
+            )
+
+        # Report any failed batches explicitly (without exposing raw provider payloads/paths)
+        failed_batches = cached.get("failed_batches") or []
+        if failed_batches:
+            st.error("Failed Batches (resumable):")
+            for fb in failed_batches:
+                friendly_batch_err = format_friendly_error(
+                    fb.get("error"),
+                    operation="batch summarization",
+                )
+                st.caption(
+                    f"Batch {fb['batch_index']} (Pages {fb['page_start']}–{fb['page_end']}): {friendly_batch_err}"
+                )
+
+        # Final Comprehensive Summary
+        final_summary = cached.get("final_summary")
+        if final_summary:
+            st.markdown(final_summary)
+            _render_copy_button(final_summary, f"full_sum_{doc_id}")
+
+            # Clickable Page References (excluding failed OCR & empty pages)
+            excluded_sum_pages = {int(item["page"]) for item in failed_ocr} | {int(p) for p in empty_pages}
+            cited_pages = extract_cited_pages(
+                final_summary,
+                total_pages,
+                failed_pages=excluded_sum_pages,
+            )
+            if cited_pages:
+                st.markdown(
+                    '<div style="font-size:0.73rem;font-weight:600;color:#64748B;margin:0.55rem 0 0.3rem 0;">PAGE REFERENCES (CLICK TO JUMP TO PAGE)</div>',
+                    unsafe_allow_html=True,
+                )
+                shown_pages = cited_pages[:16]
+                ref_cols = st.columns(4)
+                for r_idx, p_num in enumerate(shown_pages):
+                    with ref_cols[r_idx % 4]:
+                        st.button(
+                            f"Page {p_num}",
+                            type="secondary",
+                            icon=":material/bookmark:",
+                            width="stretch",
+                            key=f"sum_ref_jump_{doc_id}_{p_num}_{r_idx}",
+                            on_click=navigate_to_citation_page,
+                            args=(doc_id, p_num, total_pages),
+                        )
+
+        # Expandable Section / Batch-Wise Summaries
+        batches = cached.get("batches") or []
+        if batches:
+            st.markdown(
+                '<div style="font-size:0.76rem;font-weight:600;color:#64748B;margin:0.85rem 0 0.35rem 0;">SECTION & BATCH-WISE SUMMARIES</div>',
+                unsafe_allow_html=True,
+            )
+            for batch in batches:
+                b_idx = batch.get("batch_index")
+                p_start = batch.get("page_start")
+                p_end = batch.get("page_end")
+                b_status = batch.get("status", "unknown")
+                words = batch.get("word_count", 0)
+                page_label = f"Page {p_start}" if p_start == p_end else f"Pages {p_start}–{p_end}"
+                exp_title = f"Batch {b_idx} · {page_label} ({words:,} words) — {b_status.capitalize()}"
+
+                with st.expander(exp_title, expanded=False):
+                    if b_status == "completed" and batch.get("summary"):
+                        safe_p_start = safe_page_number(p_start, total_pages)
+                        if safe_p_start is not None:
+                            st.button(
+                                f"Open Page {safe_p_start} in PDF Viewer",
+                                type="secondary",
+                                icon=":material/open_in_new:",
+                                key=f"batch_jump_{doc_id}_{b_idx}_{safe_p_start}",
+                                on_click=navigate_to_citation_page,
+                                args=(doc_id, safe_p_start, total_pages),
+                            )
+                        st.markdown(batch["summary"])
+                    else:
+                        friendly_batch_err = format_friendly_error(
+                            batch.get("error"),
+                            operation="batch summarization",
+                        )
+                        st.error(f"This batch could not be summarized: {friendly_batch_err}")
+
+
 def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
-    """Right column: AI Chat conversation, suggested questions, citations & input."""
+    """Right column: AI Chat (RAG) and Full-Document Map-Reduce Summary."""
     doc_id = doc["document_id"]
     total_pages = max(1, int(doc.get("total_pages", 1)))
 
@@ -310,59 +715,104 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
     messages = conv.get("messages", [])
 
     sparkle_svg = lucide_icon("sparkles", size=16, color="#6366F1")
-    hdr_left, hdr_right = st.columns([3.2, 1.1], vertical_alignment="center")
-    with hdr_left:
-        st.html(
-            f"""
-            <div class="workspace-panel-header" style="margin-bottom:0;">
-                <div style="display:flex;align-items:center;gap:9px;min-width:0;">
-                    <div style="width:32px;height:32px;border-radius:9px;background:rgba(99,102,241,0.1);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
-                        {sparkle_svg}
-                    </div>
-                    <div style="min-width:0;">
-                        <div style="font-weight:600;font-size:0.92rem;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-                            {html.escape(conv.get('title', 'AI Document Assistant'))}
+    with st.container(key="ws_ai_header"):
+        hdr_left, hdr_sum, hdr_new = st.columns([2.5, 1.55, 0.95], vertical_alignment="center")
+        with hdr_left:
+            st.html(
+                f"""
+                <div class="workspace-panel-header" style="margin-bottom:0;">
+                    <div style="display:flex;align-items:center;gap:9px;min-width:0;">
+                        <div style="width:32px;height:32px;border-radius:9px;background:rgba(99,102,241,0.1);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
+                            {sparkle_svg}
                         </div>
-                        <div style="font-size:0.75rem;color:#64748B;">
-                            Grounded Q&A · Top-{st.session_state.get('retrieval_top_k', 4)} FAISS retrieval
+                        <div style="min-width:0;">
+                            <div style="font-weight:600;font-size:0.9rem;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                                {html.escape(conv.get('title', 'AI Document Assistant'))}
+                            </div>
+                            <div style="font-size:0.74rem;color:#64748B;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                                Context: {html.escape(doc['original_filename'])} · Top-{st.session_state.get('retrieval_top_k', 4)} FAISS chunks
+                            </div>
                         </div>
                     </div>
                 </div>
-                <span class="status-pill status-pill-accent">AI Assistant</span>
-            </div>
-            """
-        )
-    with hdr_right:
-        if st.button(
-            "New Chat",
-            type="secondary",
-            icon=":material/add_comment:",
-            width="stretch",
-            key=f"ws_new_chat_{doc_id}",
-        ):
-            create_conversation(doc)
-            st.rerun()
+                """
+            )
+        with hdr_sum:
+            if st.button(
+                "Summarize Entire Document",
+                type="primary",
+                icon=":material/summarize:",
+                width="stretch",
+                key=f"ws_summarize_entire_doc_{doc_id}",
+                help="Run hierarchical Map-Reduce summarization across all extracted pages",
+            ):
+                st.session_state.workspace_right_tab = "summary"
+                st.session_state[f"ws_mode_seg_{doc_id}"] = "Full Summary"
+                st.session_state.trigger_full_summary = True
+                st.session_state.force_refresh_summary = False
+                st.rerun()
+        with hdr_new:
+            if st.button(
+                "New Chat",
+                type="secondary",
+                icon=":material/add_comment:",
+                width="stretch",
+                key=f"ws_new_chat_{doc_id}",
+            ):
+                create_conversation(doc)
+                st.session_state.workspace_right_tab = "chat"
+                st.session_state[f"ws_mode_seg_{doc_id}"] = "AI Chat (RAG)"
+                st.rerun()
 
-    st.markdown("<div style='height:0.5rem;'></div>", unsafe_allow_html=True)
+    tab_key = f"ws_mode_seg_{doc_id}"
+    default_tab_label = (
+        "Full Summary"
+        if st.session_state.get("workspace_right_tab") == "summary"
+        else "AI Chat (RAG)"
+    )
+    if st.session_state.pop("_sync_right_mode_doc", None) == doc_id or tab_key not in st.session_state:
+        st.session_state[tab_key] = default_tab_label
 
-    # Chat message stream
-    chat_container = st.container(height=535, border=True)
+    chosen_tab = st.segmented_control(
+        "Assistant Mode",
+        options=["AI Chat (RAG)", "Full Summary"],
+        label_visibility="collapsed",
+        key=tab_key,
+        width="stretch",
+    )
+    if chosen_tab == "Full Summary":
+        st.session_state.workspace_right_tab = "summary"
+        _render_full_summary_panel(doc)
+        return
+
+    st.session_state.workspace_right_tab = "chat"
+
+    pending_q = st.session_state.get("pending_question")
+    pending_retry = st.session_state.get("pending_retry_question")
+
+    # Chat message stream (adaptive height + autoscroll via .st-key-ws_chat_stream)
+    chat_container = st.container(
+        key="ws_chat_stream",
+        height=555,
+        border=True,
+        autoscroll=True,
+    )
     with chat_container:
-        # AI Welcome Bubble
         bot_icon = lucide_icon("sparkles", size=14, color="#6366F1")
-        st.html(
-            f"""
-            <div class="chat-role-label">{bot_icon}<span>PDF AI Assistant</span></div>
-            <div class="chat-bubble-assistant" style="background:linear-gradient(135deg,#FFFFFF 0%,#F5F3FF 100%);">
-                <div style="font-size:0.93rem;line-height:1.55;color:#111827;">
-                    {html.escape(WELCOME_MESSAGE)}
-                </div>
-            </div>
-            """
-        )
 
-        # Suggested Questions (shown cleanly when conversation has no messages yet)
-        if not messages:
+        # Show Welcome Message + Suggested Questions only before the first message is sent
+        if not messages and not pending_q and not pending_retry:
+            st.html(
+                f"""
+                <div class="chat-role-label">{bot_icon}<span>PDF AI Assistant</span></div>
+                <div class="chat-bubble-assistant" style="background:linear-gradient(135deg,#FFFFFF 0%,#F5F3FF 100%);">
+                    <div style="font-size:0.93rem;line-height:1.55;color:#111827;">
+                        {html.escape(WELCOME_MESSAGE)}
+                    </div>
+                </div>
+                """
+            )
+
             st.markdown(
                 '<div style="font-size:0.78rem;font-weight:600;color:#64748B;margin:0.85rem 0 0.45rem 0;">SUGGESTED QUESTIONS</div>',
                 unsafe_allow_html=True,
@@ -389,6 +839,27 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
                 st.html(
                     f'<div class="chat-bubble-user">{html.escape(content)}</div>'
                 )
+            elif msg.get("is_error"):
+                st.html(
+                    f'<div class="chat-role-label" style="justify-content:space-between;">'
+                    f'<span style="display:inline-flex;align-items:center;gap:6px;">{bot_icon}<span>PDF AI Assistant</span></span>'
+                    f'<span class="status-pill" style="background:rgba(239,68,68,0.12);color:#DC2626;font-size:0.68rem;padding:2px 8px;">Error</span>'
+                    f"</div>"
+                )
+                with st.container(border=True):
+                    st.error(content)
+                    # Offer a clean retry when preceded by a user prompt
+                    if msg_idx > 0 and messages[msg_idx - 1].get("role") == "user":
+                        prev_question = messages[msg_idx - 1].get("content", "")
+                        if prev_question and st.button(
+                            "Retry Question",
+                            type="secondary",
+                            icon=":material/refresh:",
+                            key=f"retry_qa_{conv_id}_{msg_idx}",
+                        ):
+                            conv["messages"].pop(msg_idx)
+                            st.session_state.pending_retry_question = prev_question
+                            st.rerun()
             else:
                 provider = msg.get("provider")
                 provider_badge = (
@@ -404,30 +875,90 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
                 with st.container(border=True):
                     st.markdown(content)
 
-                    sources = msg.get("sources") or []
+                    failed_ocr_set = set(get_failed_ocr_pages(doc.get("storage_dir", "")).keys())
+                    sources = normalize_source_references(
+                        msg.get("sources"),
+                        total_pages,
+                        current_document_id=doc_id,
+                        conversation_document_id=conv.get("document_id"),
+                        failed_pages=failed_ocr_set,
+                    )
                     if sources:
-                        st.markdown(
-                            '<div style="font-size:0.73rem;font-weight:600;color:#64748B;margin:0.4rem 0 0.3rem 0;">SOURCE REFERENCES (CLICK TO JUMP TO PAGE)</div>',
-                            unsafe_allow_html=True,
-                        )
-                        src_cols = st.columns(min(4, len(sources)))
-                        for s_idx, source in enumerate(sources):
-                            page_num = int(source.get("page", 1))
-                            score_pct = int(round(float(source.get("score", 0.0)) * 100))
-                            with src_cols[s_idx % min(4, len(sources))]:
-                                st.button(
-                                    f"Page {page_num} · {score_pct}%",
-                                    type="secondary",
-                                    icon=":material/bookmark:",
-                                    width="stretch",
-                                    key=f"src_jump_{conv_id}_{msg_idx}_{s_idx}_{page_num}",
-                                    help=f"Jump PDF viewer to page {page_num} (similarity {source.get('score')})",
-                                    on_click=set_viewer_page,
-                                    args=(doc_id, page_num, total_pages),
-                                )
+                        retrieved_sources = [
+                            s for s in sources if s.get("source_type", "retrieved") != "summary"
+                        ]
+                        summary_sources = [
+                            s for s in sources if s.get("source_type") == "summary"
+                        ]
 
-                        page_nums = [int(s["page"]) for s in sources if "page" in s]
-                        excerpts = get_page_chunk_excerpts(doc.get("storage_dir", ""), page_nums)
+                        if retrieved_sources:
+                            st.markdown(
+                                '<div style="font-size:0.73rem;font-weight:600;color:#64748B;margin:0.4rem 0 0.3rem 0;">SOURCE REFERENCES (CLICK TO JUMP TO PAGE)</div>',
+                                unsafe_allow_html=True,
+                            )
+                            src_cols = st.columns(min(4, len(retrieved_sources)))
+                            for s_idx, source in enumerate(retrieved_sources):
+                                page_num = source["page"]
+                                score_pct = source["score_pct"]
+                                is_legacy = "document_id" not in source
+                                label = (
+                                    f"Page {page_num} · {score_pct}%"
+                                    if score_pct is not None
+                                    else f"Page {page_num}"
+                                )
+                                help_txt = (
+                                    f"Jump PDF viewer to page {page_num} (relevance {score_pct}%)"
+                                    if score_pct is not None
+                                    else f"Jump PDF viewer to page {page_num}"
+                                )
+                                if is_legacy:
+                                    help_txt += " · Legacy saved citation"
+                                with src_cols[s_idx % min(4, len(retrieved_sources))]:
+                                    st.button(
+                                        label,
+                                        type="secondary",
+                                        icon=":material/bookmark:",
+                                        width="stretch",
+                                        key=f"src_jump_{conv_id}_{msg_idx}_{s_idx}_{page_num}",
+                                        help=help_txt,
+                                        on_click=navigate_to_citation_page,
+                                        args=(doc_id, page_num, total_pages),
+                                    )
+
+                        if summary_sources:
+                            st.markdown(
+                                '<div style="font-size:0.73rem;font-weight:600;color:#64748B;margin:0.5rem 0 0.3rem 0;">SUMMARY & SECTION REFERENCES (CLICK TO JUMP TO PAGE)</div>',
+                                unsafe_allow_html=True,
+                            )
+                            shown_sum = summary_sources[:24]
+                            sum_cols = st.columns(min(4, len(shown_sum)))
+                            for r_idx, source in enumerate(shown_sum):
+                                page_num = source["page"]
+                                with sum_cols[r_idx % min(4, len(shown_sum))]:
+                                    st.button(
+                                        f"Page {page_num}",
+                                        type="secondary",
+                                        icon=":material/menu_book:",
+                                        width="stretch",
+                                        key=f"sum_src_jump_{conv_id}_{msg_idx}_{r_idx}_{page_num}",
+                                        help=f"Jump PDF viewer to page {page_num} (referenced in verified summary; no similarity score)",
+                                        on_click=navigate_to_citation_page,
+                                        args=(doc_id, page_num, total_pages),
+                                    )
+
+                        query_for_msg = None
+                        for prev_idx in range(msg_idx - 1, -1, -1):
+                            if messages[prev_idx].get("role") == "user":
+                                query_for_msg = messages[prev_idx].get("content")
+                                break
+
+                        page_nums = [s["page"] for s in retrieved_sources]
+                        excerpts = get_page_chunk_excerpts(
+                            doc.get("storage_dir", ""),
+                            page_nums,
+                            query=query_for_msg,
+                            sources=retrieved_sources,
+                        )
                         if excerpts:
                             with st.expander("View referenced excerpts"):
                                 for p_num, excerpt in excerpts.items():
@@ -436,20 +967,34 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
 
                     _render_copy_button(content, f"{conv_id}_{msg_idx}")
 
-        # Handle pending question (from suggestion chip or form submit)
-        pending_q = st.session_state.pop("pending_question", None)
-        if pending_q:
-            st.html(f'<div class="chat-bubble-user">{html.escape(pending_q)}</div>')
+        # Handle pending question (new question or retry)
+        active_query = st.session_state.get("pending_question")
+        st.session_state.pending_question = None
+        is_retry_run = False
+        if not active_query:
+            active_query = st.session_state.get("pending_retry_question")
+            st.session_state.pending_retry_question = None
+            is_retry_run = bool(active_query)
+
+        if active_query:
+            if not is_retry_run:
+                st.html(f'<div class="chat-bubble-user">{html.escape(active_query)}</div>')
             thinking_placeholder = st.empty()
             thinking_placeholder.html(
                 """
                 <div class="thinking-box">
                     <div class="thinking-dots"><span></span><span></span><span></span></div>
-                    <span>Searching FAISS index and generating grounded answer...</span>
+                    <span>Searching document index and generating grounded answer...</span>
                 </div>
                 """
             )
-            _process_user_question(pending_q, doc, conv)
+            with st.spinner("Generating answer..."):
+                _process_user_question(
+                    active_query,
+                    doc,
+                    conv,
+                    append_user=not is_retry_run,
+                )
             thinking_placeholder.empty()
             st.rerun()
 
@@ -508,62 +1053,106 @@ def render_workspace(documents: list[dict[str, Any]]) -> None:
 
     active_doc = docs_by_id[selected_id]
 
-    # Top Workspace Switcher Bar
-    bar_left, bar_mid, bar_right = st.columns([3.2, 1.8, 1.0], vertical_alignment="center")
-    with bar_left:
-        doc_ids = [d["document_id"] for d in documents]
-        current_idx = doc_ids.index(selected_id)
-        picked_id = st.selectbox(
-            "Active Document",
-            options=doc_ids,
-            index=current_idx,
-            format_func=lambda did: f"{docs_by_id[did]['original_filename']} ({docs_by_id[did].get('total_pages', 0)} pages)",
-            label_visibility="collapsed",
-            key="workspace_doc_switcher",
+    # Top Workspace Switcher Bar (wraps cleanly on smaller screens)
+    with st.container(key="ws_top_bar"):
+        bar_left, bar_mid, bar_layout, bar_right = st.columns(
+            [2.6, 1.7, 1.35, 0.95],
+            vertical_alignment="center",
         )
-        if picked_id != selected_id:
-            open_document_workspace(docs_by_id[picked_id])
-            st.rerun()
-
-    with bar_mid:
-        doc_convs = [
-            c for c in get_conversations_sorted()
-            if c.get("document_id") == selected_id
-        ]
-        if doc_convs:
-            conv_ids = [c["id"] for c in doc_convs]
-            active_cid = st.session_state.get("active_conversation_id")
-            conv_idx = conv_ids.index(active_cid) if active_cid in conv_ids else 0
-            picked_cid = st.selectbox(
-                "Conversation Thread",
-                options=conv_ids,
-                index=conv_idx,
-                format_func=lambda cid: next(
-                    (c["title"] for c in doc_convs if c["id"] == cid), cid
-                ),
+        with bar_left:
+            doc_ids = [d["document_id"] for d in documents]
+            current_idx = doc_ids.index(selected_id)
+            picked_id = st.selectbox(
+                "Active Document",
+                options=doc_ids,
+                index=current_idx,
+                format_func=lambda did: f"{docs_by_id[did]['original_filename']} ({docs_by_id[did].get('total_pages', 0)} pages)",
                 label_visibility="collapsed",
-                key=f"workspace_conv_switcher_{selected_id}",
+                key="workspace_doc_switcher",
             )
-            if picked_cid != active_cid:
-                st.session_state.active_conversation_id = picked_cid
+            if picked_id != selected_id:
+                open_document_workspace(docs_by_id[picked_id])
                 st.rerun()
 
-    with bar_right:
-        if st.button(
-            "Dashboard",
-            type="secondary",
-            icon=":material/arrow_back:",
-            width="stretch",
-            key="ws_back_dashboard",
-        ):
-            st.session_state.current_page = "Dashboard"
-            st.rerun()
+        with bar_mid:
+            doc_convs = [
+                c for c in get_conversations_sorted()
+                if c.get("document_id") == selected_id
+            ]
+            if doc_convs:
+                conv_ids = [c["id"] for c in doc_convs]
+                raw_titles = [c.get("title", c["id"]) for c in doc_convs]
+                title_counts: dict[str, int] = {}
+                for t in raw_titles:
+                    title_counts[t] = title_counts.get(t, 0) + 1
+                conv_titles = {
+                    c["id"]: (
+                        f"{c.get('title', c['id'])} · {c['id'][:4]}"
+                        if title_counts.get(c.get("title", c["id"]), 0) > 1
+                        else c.get("title", c["id"])
+                    )
+                    for c in doc_convs
+                }
+                active_cid = st.session_state.get("active_conversation_id")
+                conv_idx = conv_ids.index(active_cid) if active_cid in conv_ids else 0
+                conv_switch_key = f"workspace_conv_switcher_{selected_id}"
+                if (
+                    st.session_state.pop("_sync_conv_switcher", False)
+                    or conv_switch_key not in st.session_state
+                    or st.session_state[conv_switch_key] not in conv_ids
+                ):
+                    st.session_state[conv_switch_key] = conv_ids[conv_idx]
+
+                def _on_conv_switch_change(
+                    key_name: str = conv_switch_key,
+                    curr_cid: str | None = active_cid,
+                ) -> None:
+                    picked = st.session_state.get(key_name)
+                    if picked and picked != curr_cid:
+                        open_conversation(picked)
+
+                st.selectbox(
+                    "Conversation Thread",
+                    options=conv_ids,
+                    format_func=lambda cid, titles=conv_titles: titles.get(cid, cid),
+                    label_visibility="collapsed",
+                    key=conv_switch_key,
+                    on_change=_on_conv_switch_change,
+                )
+
+        with bar_layout:
+            layout_mode = st.segmented_control(
+                "Workspace Layout",
+                options=["Split", "PDF", "Chat"],
+                label_visibility="collapsed",
+                key="workspace_layout_mode",
+                width="stretch",
+            )
+            if not layout_mode:
+                layout_mode = "Split"
+
+        with bar_right:
+            if st.button(
+                "Dashboard",
+                type="secondary",
+                icon=":material/arrow_back:",
+                width="stretch",
+                key="ws_back_dashboard",
+            ):
+                st.session_state.current_page = "Dashboard"
+                st.rerun()
 
     st.markdown("<div style='height:0.35rem;'></div>", unsafe_allow_html=True)
 
-    # Two-Column Workspace: Left = PDF Viewer, Right = AI Chat Assistant
-    left_col, right_col = st.columns([1.02, 1.13], gap="large")
-    with left_col:
+    # Responsive Workspace Panels (Split stacks automatically <=1024px via .st-key-ws_split_pane)
+    if layout_mode == "PDF":
         _render_pdf_viewer_column(active_doc)
-    with right_col:
+    elif layout_mode == "Chat":
         _render_chat_assistant_column(active_doc)
+    else:
+        with st.container(key="ws_split_pane"):
+            left_col, right_col = st.columns([1.0, 1.08], gap="large")
+            with left_col:
+                _render_pdf_viewer_column(active_doc)
+            with right_col:
+                _render_chat_assistant_column(active_doc)

@@ -252,8 +252,11 @@ def process_pdf(
                     )
 
                     extracted_content.append(
-                        f"\n\nPAGE {page_number}\n"
-                        f"[EXTRACTION FAILED: {error}]\n"
+                        "\n\n"
+                        + "=" * 60
+                        + f"\nPAGE {page_number}\n"
+                        + "=" * 60
+                        + f"\n\n[EXTRACTION FAILED: {error}]\n"
                     )
 
                 if progress_callback:

@@ -19,6 +19,7 @@ from ui.services import (
     check_document_index_exists,
     format_date_short,
     format_file_size,
+    log_and_format_error,
     remove_document,
 )
 from ui.state import delete_conversations_for_document, open_document_workspace
@@ -125,34 +126,59 @@ def render_documents_page(documents: list[dict[str, Any]]) -> None:
                     """
                 )
 
-                btn_open, btn_del = st.columns([2.2, 1.0])
-                with btn_open:
-                    if st.button(
-                        "Open Workspace",
-                        type="primary",
-                        icon=":material/open_in_new:",
-                        width="stretch",
-                        key=f"doc_card_open_{doc_id}",
-                    ):
-                        open_document_workspace(doc)
-                        st.rerun()
-                with btn_del:
-                    if st.button(
-                        "Delete",
-                        type="secondary",
-                        icon=":material/delete:",
-                        width="stretch",
-                        key=f"doc_card_del_{doc_id}",
-                    ):
-                        try:
-                            remove_document(doc_id)
-                            delete_conversations_for_document(doc_id)
-                            if st.session_state.get("selected_document_id") == doc_id:
-                                st.session_state.selected_document_id = None
-                            st.toast(
-                                f"Deleted {doc['original_filename']}.",
-                                icon=":material/delete:",
-                            )
+                pending_del = st.session_state.get("pending_delete_doc_id") == doc_id
+                if not pending_del:
+                    btn_open, btn_del = st.columns([2.2, 1.0])
+                    with btn_open:
+                        if st.button(
+                            "Open Workspace",
+                            type="primary",
+                            icon=":material/open_in_new:",
+                            width="stretch",
+                            key=f"doc_card_open_{doc_id}",
+                        ):
+                            open_document_workspace(doc)
                             st.rerun()
-                        except Exception as exc:
-                            st.error(f"Delete failed: {exc}")
+                    with btn_del:
+                        if st.button(
+                            "Delete",
+                            type="secondary",
+                            icon=":material/delete:",
+                            width="stretch",
+                            key=f"doc_card_del_{doc_id}",
+                        ):
+                            st.session_state.pending_delete_doc_id = doc_id
+                            st.rerun()
+                else:
+                    st.caption("Confirm permanent deletion of this PDF and its FAISS index?")
+                    c_confirm, c_cancel = st.columns(2)
+                    with c_confirm:
+                        if st.button(
+                            "Confirm Delete",
+                            type="primary",
+                            icon=":material/delete_forever:",
+                            width="stretch",
+                            key=f"doc_card_confirm_del_{doc_id}",
+                        ):
+                            try:
+                                remove_document(doc_id)
+                                delete_conversations_for_document(doc_id)
+                                if st.session_state.get("selected_document_id") == doc_id:
+                                    st.session_state.selected_document_id = None
+                                st.session_state.pending_delete_doc_id = None
+                                st.toast(
+                                    f"Deleted {doc['original_filename']}.",
+                                    icon=":material/delete:",
+                                )
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(log_and_format_error("document deletion", exc))
+                    with c_cancel:
+                        if st.button(
+                            "Cancel",
+                            type="secondary",
+                            width="stretch",
+                            key=f"doc_card_cancel_del_{doc_id}",
+                        ):
+                            st.session_state.pending_delete_doc_id = None
+                            st.rerun()

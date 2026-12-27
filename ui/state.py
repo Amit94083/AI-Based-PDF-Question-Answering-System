@@ -65,10 +65,20 @@ def init_session_state() -> None:
         "viewer_mode": "pdf",
         "retrieval_top_k": 4,
         "pending_question": None,
+        "pending_retry_question": None,
         "confirm_clear_history": False,
         "history_search_query": "",
         "docs_search_query": "",
         "new_chat_notice": False,
+        "pending_delete_doc_id": None,
+        "workspace_right_tab": "chat",
+        "workspace_layout_mode": "Split",
+        "trigger_full_summary": False,
+        "force_refresh_summary": False,
+        "provider_live_status": {
+            "gemini": "Not verified",
+            "openrouter": "Not verified",
+        },
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -90,14 +100,32 @@ def get_active_conversation() -> dict[str, Any] | None:
     return st.session_state.conversations.get(conv_id)
 
 
+def clear_transient_workspace_actions() -> None:
+    """Clear pending QA/summary triggers so they cannot leak across switches."""
+    st.session_state.pending_question = None
+    st.session_state.pending_retry_question = None
+    st.session_state.trigger_full_summary = False
+    st.session_state.force_refresh_summary = False
+
+
+def sync_workspace_right_mode(doc_id: str | None, mode: str = "chat") -> None:
+    """Keep workspace_right_tab synchronized and queue per-doc mode control sync."""
+    normalized = "summary" if mode == "summary" else "chat"
+    st.session_state.workspace_right_tab = normalized
+    if doc_id:
+        st.session_state["_sync_right_mode_doc"] = doc_id
+
+
 def create_conversation(document: dict[str, Any]) -> dict[str, Any]:
     """Create and activate a new conversation bound to a document."""
+    doc_id = document["document_id"]
+    clear_transient_workspace_actions()
     conv_id = uuid.uuid4().hex[:12]
     now = _utc_now_iso()
     conv = {
         "id": conv_id,
         "title": f"New Chat · {document['original_filename']}",
-        "document_id": document["document_id"],
+        "document_id": doc_id,
         "document_name": document["original_filename"],
         "created_at": now,
         "updated_at": now,
@@ -105,8 +133,10 @@ def create_conversation(document: dict[str, Any]) -> dict[str, Any]:
     }
     st.session_state.conversations[conv_id] = conv
     st.session_state.active_conversation_id = conv_id
-    st.session_state.selected_document_id = document["document_id"]
-    st.session_state.viewer_page.setdefault(document["document_id"], 1)
+    st.session_state.selected_document_id = doc_id
+    st.session_state["_sync_conv_switcher"] = True
+    st.session_state.viewer_page.setdefault(doc_id, 1)
+    sync_workspace_right_mode(doc_id, "chat")
     _save_persisted_conversations(st.session_state.conversations)
     return conv
 
@@ -117,12 +147,12 @@ def open_document_workspace(
 ) -> None:
     """Switch to Document Workspace for the selected PDF."""
     doc_id = document["document_id"]
-    st.session_state.selected_document_id = doc_id
-    st.session_state.current_page = "Workspace"
-    st.session_state.viewer_page.setdefault(doc_id, 1)
+    prev_doc_id = st.session_state.get("selected_document_id")
+    prev_conv_id = st.session_state.get("active_conversation_id")
 
     if force_new_chat:
         create_conversation(document)
+        st.session_state.current_page = "Workspace"
         return
 
     # Re-use most recent conversation for this document if one exists
@@ -131,8 +161,18 @@ def open_document_workspace(
         for conv in get_conversations_sorted()
         if conv.get("document_id") == doc_id
     ]
+    target_conv_id = matching[0]["id"] if matching else None
+    if prev_doc_id != doc_id or (target_conv_id is not None and prev_conv_id != target_conv_id):
+        clear_transient_workspace_actions()
+
+    st.session_state.selected_document_id = doc_id
+    st.session_state.current_page = "Workspace"
+    st.session_state.viewer_page.setdefault(doc_id, 1)
+
     if matching:
         st.session_state.active_conversation_id = matching[0]["id"]
+        st.session_state["_sync_conv_switcher"] = True
+        sync_workspace_right_mode(doc_id, "chat")
     else:
         create_conversation(document)
 
@@ -142,11 +182,20 @@ def open_conversation(conv_id: str) -> bool:
     conv = st.session_state.conversations.get(conv_id)
     if not conv:
         return False
+    prev_conv_id = st.session_state.get("active_conversation_id")
+    prev_doc_id = st.session_state.get("selected_document_id")
+    target_doc_id = conv.get("document_id")
+
+    if prev_conv_id != conv_id or prev_doc_id != target_doc_id:
+        clear_transient_workspace_actions()
+
     st.session_state.active_conversation_id = conv_id
-    st.session_state.selected_document_id = conv.get("document_id")
+    st.session_state.selected_document_id = target_doc_id
     st.session_state.current_page = "Workspace"
-    if conv.get("document_id"):
-        st.session_state.viewer_page.setdefault(conv["document_id"], 1)
+    st.session_state["_sync_conv_switcher"] = True
+    sync_workspace_right_mode(target_doc_id, "chat")
+    if target_doc_id:
+        st.session_state.viewer_page.setdefault(target_doc_id, 1)
     return True
 
 
@@ -156,6 +205,7 @@ def append_message(
     content: str,
     sources: list[dict[str, Any]] | None = None,
     provider: str | None = None,
+    is_error: bool = False,
 ) -> None:
     """Append a message to a conversation and persist it."""
     conv = st.session_state.conversations.get(conv_id)
@@ -169,6 +219,7 @@ def append_message(
             "content": content,
             "sources": sources or [],
             "provider": provider,
+            "is_error": bool(is_error),
             "timestamp": now,
         }
     )
@@ -220,3 +271,10 @@ def set_viewer_page(doc_id: str, page_number: int, total_pages: int) -> None:
     clamped = max(1, min(int(page_number), max(1, int(total_pages))))
     st.session_state.viewer_page[doc_id] = clamped
     st.session_state[f"pdf_page_num_{doc_id}"] = clamped
+
+
+def navigate_to_citation_page(doc_id: str, page_number: int, total_pages: int) -> None:
+    """Navigate to a cited page and switch Chat-only layout to Split so the PDF is visible."""
+    if st.session_state.get("workspace_layout_mode") == "Chat":
+        st.session_state.workspace_layout_mode = "Split"
+    set_viewer_page(doc_id, page_number, total_pages)

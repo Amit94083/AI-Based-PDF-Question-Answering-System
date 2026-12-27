@@ -11,7 +11,12 @@ from typing import Any
 import streamlit as st
 
 from ui.components.common import render_page_header
-from ui.services import get_backend_config, get_dashboard_stats
+from ui.services import (
+    get_backend_config,
+    get_dashboard_stats,
+    get_system_health,
+    verify_provider_live_availability,
+)
 from ui.state import APP_VERSION, clear_all_conversations
 from ui.theme import lucide_icon
 
@@ -54,6 +59,7 @@ def render_settings_page(documents: list[dict[str, Any]]) -> None:
     """Render the Settings & System Configuration view."""
     cfg = get_backend_config()
     stats = get_dashboard_stats(documents, st.session_state.conversations)
+    health = get_system_health()
 
     render_page_header(
         "Settings",
@@ -67,16 +73,27 @@ def render_settings_page(documents: list[dict[str, Any]]) -> None:
         _render_kv_card(
             "sparkles",
             "Model Information",
-            "LLM generation & OCR vision providers",
+            "Configured keys vs. verified live availability",
             [
                 ("Primary LLM", cfg["gemini_model"]),
-                ("Gemini API Key", "Configured" if cfg["gemini_configured"] else "Not configured"),
+                ("Gemini Key (.env)", "Configured" if cfg["gemini_configured"] else "Not configured"),
+                ("Gemini Live Status", health["gemini_live"]),
                 ("Fallback LLM", cfg["openrouter_model"]),
-                ("OpenRouter API Key", "Configured" if cfg["openrouter_configured"] else "Not configured"),
-                ("OCR Extraction Model", cfg["ocr_model"]),
-                ("OCR Render Resolution", f"{cfg['ocr_dpi']} DPI (Batch size: {cfg['ocr_batch_size']})"),
+                ("OpenRouter Key (.env)", "Configured" if cfg["openrouter_configured"] else "Not configured"),
+                ("OpenRouter Live Status", health["openrouter_live"]),
+                ("OCR Extraction Model", f"{cfg['ocr_model']} ({cfg['ocr_dpi']} DPI)"),
             ],
         )
+        if st.button(
+            "Verify Live Provider Availability",
+            type="secondary",
+            icon=":material/network_check:",
+            width="stretch",
+            key="settings_verify_providers",
+        ):
+            with st.spinner("Testing live reachability of configured AI providers..."):
+                verify_provider_live_availability()
+            st.rerun()
 
     with col2:
         _render_kv_card(

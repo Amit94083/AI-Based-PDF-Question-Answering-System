@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import re
 import time
 from datetime import datetime, timezone
@@ -30,8 +29,9 @@ from ai_provider import (
     is_retryable_error,
     sanitize_error_message,
 )
+from app_logging import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger("document_summarizer")
 
 
 SUMMARY_CACHE_FILENAME = "summary_cache.json"
@@ -1029,7 +1029,7 @@ def summarize_document(
                 "status": "failed",
                 "provider": None,
                 "summary": None,
-                "error": str(exc),
+                "error": sanitize_error_message(exc),
             }
             batch_records.append(rec)
             failed_batches.append(
@@ -1037,7 +1037,7 @@ def summarize_document(
                     "batch_index": b_idx,
                     "page_start": batch["page_start"],
                     "page_end": batch["page_end"],
-                    "error": str(exc),
+                    "error": sanitize_error_message(exc),
                 }
             )
 
@@ -1121,7 +1121,7 @@ def summarize_document(
             "final_summary": None,
             "final_provider": None,
             "reduce_passes": 0,
-            "reduce_error": str(exc),
+            "reduce_error": sanitize_error_message(exc),
             "updated_at": _utc_now_iso(),
             "source_mode": doc_info["source_mode"],
             "from_cache": False,

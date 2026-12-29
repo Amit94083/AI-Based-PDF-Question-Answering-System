@@ -5,8 +5,11 @@ import faiss
 import numpy as np
 
 from pathlib import Path
+from app_logging import get_logger
 from text_processor import create_chunks
 from embedding_generator import model, generate_embeddings
+
+logger = get_logger("vector_database")
 
 
 # ==========================================
@@ -83,10 +86,11 @@ def save_vector_database(
             indent=4
         )
 
-    print("\nVector database saved successfully!")
-    print("Storage folder:", storage_dir)
-    print("Total vectors:", index.ntotal)
-    print("Vector dimensions:", dimension)
+    logger.info(
+        "Vector database saved (%s vectors, %s dims).",
+        index.ntotal,
+        dimension,
+    )
 
 
 # ==========================================
@@ -533,10 +537,7 @@ def build_vector_database(
     if not chunks:
         raise ValueError("No chunks could be created.")
 
-    print("\nTotal chunks:", len(chunks))
-
-    # Generate embeddings
-    print("\nGenerating PDF embeddings...")
+    logger.info("Building FAISS vector database for %s chunk(s).", len(chunks))
 
     embeddings = generate_embeddings(chunks)
 

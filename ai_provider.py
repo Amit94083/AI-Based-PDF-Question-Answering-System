@@ -7,7 +7,6 @@ and secret-safe logging.
 from __future__ import annotations
 
 import email.utils
-import logging
 import os
 import re
 import threading
@@ -21,9 +20,11 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
+from app_logging import get_logger, sanitize_error_message
+
 load_dotenv()
 
-logger = logging.getLogger(__name__)
+logger = get_logger("ai_provider")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
@@ -60,13 +61,6 @@ _CLIENT_LOCK = threading.Lock()
 _CACHED_CLIENT: Any = None
 _CACHED_CLIENT_KEY: tuple[str, int, Any] | None = None
 
-_SECRET_PATTERNS = [
-    re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+=/]+", flags=re.IGNORECASE),
-    re.compile(r"([?&]key=)[^&\s'\"]+", flags=re.IGNORECASE),
-    re.compile(r"\bsk-[A-Za-z0-9\-_]{10,}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z\-_]{16,}\b"),
-]
-
 _PERMANENT_ERROR_MARKERS = (
     "api key is missing",
     "api_key_invalid",
@@ -102,19 +96,6 @@ _TRANSIENT_ERROR_MARKERS = (
     "connection error",
     "temporarily failed",
 )
-
-
-def sanitize_error_message(error: Exception | str | None, max_len: int = 240) -> str:
-    """Redact potential API keys/tokens and cap error text length for safe logging."""
-    raw = str(error or "").strip()
-    if not raw:
-        return type(error).__name__ if isinstance(error, Exception) else "Unknown error"
-    cleaned = " ".join(raw.split())
-    for pat in _SECRET_PATTERNS:
-        cleaned = pat.sub(r"\1[REDACTED]" if pat.groups else "[REDACTED]", cleaned)
-    if len(cleaned) > max_len:
-        cleaned = cleaned[:max_len] + "..."
-    return cleaned
 
 
 def extract_http_status(error: Exception | None) -> int | None:

@@ -7,7 +7,6 @@ remain delegated to the existing backend modules.
 from __future__ import annotations
 
 import json
-import logging
 import math
 import re
 from datetime import datetime
@@ -19,6 +18,7 @@ import requests
 import streamlit as st
 
 import ai_provider
+from app_logging import get_logger, redact_sensitive_text
 import document_manager
 import document_summarizer
 import embedding_generator
@@ -28,14 +28,7 @@ import text_processor
 import vector_database
 
 
-logger = logging.getLogger("pdf_ai_assistant")
-if not logger.handlers:
-    _log_handler = logging.StreamHandler()
-    _log_handler.setFormatter(
-        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-    )
-    logger.addHandler(_log_handler)
-    logger.setLevel(logging.INFO)
+logger = get_logger()
 
 
 def format_friendly_error(
@@ -73,6 +66,8 @@ def format_friendly_error(
             "The document content could not be condensed within the configured summary size limits. "
             "Please try regenerating or reducing batch size."
         )
+    if isinstance(raw_error, document_manager.PDFValidationError):
+        return redact_sensitive_text(str(raw_error))
     if isinstance(raw_error, ValueError) or "please enter" in text or "cannot be empty" in text:
         return "The input provided could not be processed. Please review it and try again."
 

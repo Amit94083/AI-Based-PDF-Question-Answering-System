@@ -1,5 +1,4 @@
 
-import logging
 import os
 import threading
 import time
@@ -15,6 +14,7 @@ from ai_provider import (
     run_with_retry,
     sanitize_error_message,
 )
+from app_logging import get_logger
 
 # ==========================================
 # 1. CONFIGURATION
@@ -32,7 +32,7 @@ BATCH_DELAY = 3
 DEFAULT_PDF_PATH = "sample_pdfs/pipeline_processing.pdf"
 DEFAULT_OUTPUT_FOLDER = "extracted_results"
 
-logger = logging.getLogger(__name__)
+logger = get_logger("full_pdf_ocr")
 _OCR_CLIENT_LOCK = threading.Lock()
 _CACHED_OCR_SIG: tuple[str, int, object] | None = None
 client = None
@@ -165,6 +165,11 @@ def process_pdf(
     if not pdf_path.lower().endswith(".pdf"):
         raise ValueError("Only PDF files are supported.")
 
+    with open(pdf_path, "rb") as f:
+        header = f.read(1024)
+    if not header or not header.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-"):
+        raise ValueError("Invalid PDF signature: file does not start with %PDF-.")
+
     os.makedirs(output_folder, exist_ok=True)
 
     text_output = os.path.join(
@@ -184,17 +189,19 @@ def process_pdf(
     document = fitz.open(pdf_path)
 
     try:
+        if getattr(document, "is_encrypted", False) or getattr(document, "needs_pass", False):
+            raise ValueError("Encrypted or password-protected PDFs are not supported.")
+
         total_pages = len(document)
+        if total_pages <= 0:
+            raise ValueError("The PDF contains zero pages.")
 
-        print("\n")
-        print("=" * 60)
-        print("       FULL PDF OCR EXTRACTION")
-        print("=" * 60)
-
-        print("PDF:", pdf_path)
-        print("Total pages:", total_pages)
-        print("DPI:", DPI)
-        print("Batch size:", BATCH_SIZE)
+        logger.info(
+            "Starting full PDF OCR extraction (%s pages, DPI=%s, batch_size=%s).",
+            total_pages,
+            DPI,
+            BATCH_SIZE,
+        )
 
         extracted_content.append(
             "AI-BASED PDF QUESTION ANSWERING SYSTEM\n"
@@ -217,10 +224,7 @@ def process_pdf(
                 total_pages
             )
 
-            print(
-                f"\nProcessing pages "
-                f"{batch_start + 1} to {batch_end}"
-            )
+            logger.info("Processing OCR pages %s to %s of %s.", batch_start + 1, batch_end, total_pages)
 
             for page_index in range(
                 batch_start,
@@ -228,11 +232,6 @@ def process_pdf(
             ):
 
                 page_number = page_index + 1
-
-                print(
-                    f"\nExtracting page "
-                    f"{page_number}/{total_pages}..."
-                )
 
                 try:
                     page = document.load_page(
@@ -259,10 +258,7 @@ def process_pdf(
 
                     successful_pages += 1
 
-                    print(
-                        f"Page {page_number} "
-                        "extracted successfully!"
-                    )
+                    logger.debug("Page %s extracted successfully.", page_number)
 
                 except Exception as error:
                     safe_error = sanitize_error_message(error)
@@ -271,10 +267,7 @@ def process_pdf(
                         (page_number, safe_error)
                     )
 
-                    print(
-                        f"Page {page_number} failed: "
-                        f"{safe_error}"
-                    )
+                    logger.warning("Page %s OCR failed: %s", page_number, safe_error)
 
                     extracted_content.append(
                         "\n\n"
@@ -292,7 +285,6 @@ def process_pdf(
                     )
 
             if batch_end < total_pages:
-                print("\nWaiting before next batch...")
                 time.sleep(BATCH_DELAY)
 
     finally:
@@ -349,18 +341,12 @@ def process_pdf(
     # 7. RETURN RESULTS
     # ======================================
 
-    print("\n")
-    print("=" * 60)
-    print("          EXTRACTION COMPLETED")
-    print("=" * 60)
-
-    print("Total pages:", total_pages)
-    print("Successful pages:", successful_pages)
-    print("Failed pages:", len(failed_pages))
-
-    print("\nOutput files:")
-    print(text_output)
-    print(report_output)
+    logger.info(
+        "PDF OCR completed: total=%s, successful=%s, failed=%s.",
+        total_pages,
+        successful_pages,
+        len(failed_pages),
+    )
 
     return {
         "text": complete_text,

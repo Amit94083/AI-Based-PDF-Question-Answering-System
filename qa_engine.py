@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
 from pathlib import Path
 from typing import Any
 
 from ai_provider import generate_answer
+from app_logging import get_logger
 from document_summarizer import load_cached_summary, load_document_pages
 from vector_database import (
     search_diverse_focused_chunks,
@@ -14,7 +14,7 @@ from vector_database import (
     search_similar_chunks,
 )
 
-logger = logging.getLogger(__name__)
+logger = get_logger("qa_engine")
 
 
 # ==========================================

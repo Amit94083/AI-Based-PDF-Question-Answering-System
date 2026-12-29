@@ -5,6 +5,8 @@ Session state and conversation persistence helpers for PDF AI Assistant.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,8 +14,13 @@ from typing import Any
 
 import streamlit as st
 
-CONVERSATIONS_STORE = Path("document_data") / "_chat_history.json"
+from app_logging import get_logger
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+CONVERSATIONS_STORE = PROJECT_ROOT / "document_data" / "_chat_history.json"
 APP_VERSION = "v1.0.0"
+
+logger = get_logger("ui.state")
 
 WELCOME_MESSAGE = (
     "Hello! I've analyzed your document. What would you like to know?"
@@ -33,22 +40,46 @@ def _utc_now_iso() -> str:
 
 
 def _load_persisted_conversations() -> dict[str, dict[str, Any]]:
-    if not CONVERSATIONS_STORE.exists():
+    store_path = Path(CONVERSATIONS_STORE)
+    if not store_path.exists():
         return {}
     try:
-        with open(CONVERSATIONS_STORE, "r", encoding="utf-8") as file:
+        with open(store_path, "r", encoding="utf-8") as file:
             data = json.load(file)
         if isinstance(data, dict):
             return data
-    except (OSError, json.JSONDecodeError):
-        pass
+        logger.warning("Ignoring malformed conversation history root type: %s.", type(data).__name__)
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Failed to load persisted conversations (%s).", type(exc).__name__)
     return {}
 
 
 def _save_persisted_conversations(conversations: dict[str, dict[str, Any]]) -> None:
-    CONVERSATIONS_STORE.parent.mkdir(parents=True, exist_ok=True)
-    with open(CONVERSATIONS_STORE, "w", encoding="utf-8") as file:
-        json.dump(conversations, file, ensure_ascii=False, indent=2)
+    dest_path = Path(CONVERSATIONS_STORE)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(dest_path.parent),
+            prefix=f".{dest_path.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            json.dump(conversations, tmp_file, ensure_ascii=False, indent=2)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, dest_path)
+    except Exception as exc:
+        logger.error("Failed to persist conversation history atomically (%s).", type(exc).__name__)
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 def init_session_state() -> None:

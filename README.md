@@ -179,6 +179,12 @@ pdf-ai-assistant/
 ├── vector_database.py             # FAISS index serialization, search & diversity ranking
 ├── .env.example                   # Environment template
 ├── .gitignore                     # Excludes venv, .env, documents/, document_data/, vector_store/
+├── alembic.ini                    # Alembic migration configuration
+├── db/                            # PostgreSQL SQLAlchemy foundation (Stage 5A)
+│   ├── config.py                  # Storage mode, engine pooling, session lifecycle
+│   ├── models.py                  # Multi-tenant ORM models and composite constraints
+│   └── repositories.py            # Tenant-scoped database repository functions
+├── migrations/                    # Alembic schema migrations
 ├── requirements.txt               # Project dependencies file
 └── README.md
 ```
@@ -209,7 +215,7 @@ cd AI-Based-PDF-Question-Answering-System
 ```powershell
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-pip install streamlit pymupdf sentence-transformers faiss-cpu numpy google-genai python-dotenv requests
+pip install -r requirements.txt
 ```
 
 **macOS / Linux:**
@@ -250,6 +256,45 @@ Backend modules can also be invoked independently for testing or CLI verificatio
 ```powershell
 python ai_provider.py
 python embedding_generator.py
+```
+
+---
+
+## PostgreSQL Database & Migrations (Stage 5A Foundation)
+
+Stage 5A introduces a PostgreSQL + SQLAlchemy 2.x + `psycopg` 3 + Alembic database foundation alongside the existing local persistence layer.
+
+### 1. Storage Mode (`APP_STORAGE_MODE`)
+
+- **`APP_STORAGE_MODE=local` (default)**: Keeps all runtime behavior on the existing local filesystem and JSON persistence (`documents/`, `document_data/`, `index.faiss`, `chunks.json`, `metadata.json`, `summary_cache.json`, and `_chat_history.json`). No database connection is opened during application startup.
+- **`APP_STORAGE_MODE=postgres`**: Reserved for upcoming multi-user SaaS stages. When enabled, `DATABASE_URL` must be configured or `db.config` raises `DatabaseConfigError`.
+
+> **Current Stage 5A Scope:** Document management, FAISS vector search, full-document summarization caches, and conversation history continue running on `local` storage while authentication and migration cutovers are built in subsequent stages.
+
+### 2. Environment Configuration
+
+Copy `.env.example` to `.env` and set your PostgreSQL connection string when preparing a database environment:
+
+```env
+APP_STORAGE_MODE=local
+DATABASE_URL=postgresql+psycopg://postgres:your_db_password_here@localhost:5432/pdf_ai_assistant
+```
+
+Optional pooling variables (`DB_POOL_SIZE`, `DB_MAX_OVERFLOW`, `DB_POOL_TIMEOUT`, `DB_POOL_RECYCLE`) are documented in `.env.example`.
+
+### 3. Alembic Setup & Migrations
+
+Alembic is already initialized via `alembic.ini` and `migrations/env.py`, reading `DATABASE_URL` from the environment against `db.models.Base.metadata`:
+
+```powershell
+# Inspect generated PostgreSQL DDL offline (no database server required)
+alembic upgrade head --sql
+
+# Apply migrations to a configured PostgreSQL database
+alembic upgrade head
+
+# Create a new migration after model changes (development)
+alembic revision --autogenerate -m "describe_change"
 ```
 
 ---

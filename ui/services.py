@@ -159,9 +159,9 @@ def get_backend_config() -> dict[str, Any]:
     )
     return {
         "gemini_model": ai_provider.GEMINI_MODEL,
-        "openrouter_model": ai_provider.OPENROUTER_MODEL,
-        "gemini_configured": bool(ai_provider.GEMINI_API_KEY),
-        "openrouter_configured": bool(ai_provider.OPENROUTER_API_KEY),
+        "openrouter_model": (ai_provider.OPENROUTER_MODEL or "").strip() or "Disabled (OPENROUTER_MODEL not configured)",
+        "gemini_configured": bool((ai_provider.GEMINI_API_KEY or "").strip()),
+        "openrouter_configured": bool((ai_provider.OPENROUTER_API_KEY or "").strip() and (ai_provider.OPENROUTER_MODEL or "").strip()),
         "ocr_model": full_pdf_ocr.MODEL_NAME,
         "ocr_dpi": full_pdf_ocr.DPI,
         "ocr_batch_size": full_pdf_ocr.BATCH_SIZE,
@@ -182,8 +182,11 @@ def get_system_health() -> dict[str, Any]:
     Distinguish API key configuration status from verified live availability.
     Never claims an external provider is 'Online' solely from key presence.
     """
-    has_gemini = bool(ai_provider.GEMINI_API_KEY)
-    has_openrouter = bool(ai_provider.OPENROUTER_API_KEY)
+    has_gemini = bool((ai_provider.GEMINI_API_KEY or "").strip())
+    has_openrouter = bool(
+        (ai_provider.OPENROUTER_API_KEY or "").strip()
+        and (ai_provider.OPENROUTER_MODEL or "").strip()
+    )
     live_map = st.session_state.get("provider_live_status", {})
     gemini_live = live_map.get("gemini", "Not verified")
     openrouter_live = live_map.get("openrouter", "Not verified")
@@ -233,8 +236,10 @@ def verify_provider_live_availability() -> dict[str, str]:
             logger.warning("Gemini live availability check failed: %s", exc)
             results["gemini"] = f"Unavailable ({type(exc).__name__})"
 
-    if not ai_provider.OPENROUTER_API_KEY:
+    if not (ai_provider.OPENROUTER_API_KEY or "").strip():
         results["openrouter"] = "Not configured"
+    elif not (ai_provider.OPENROUTER_MODEL or "").strip():
+        results["openrouter"] = "Disabled (model not set)"
     else:
         try:
             resp = requests.get(

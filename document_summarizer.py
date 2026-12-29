@@ -22,7 +22,14 @@ from typing import Any, Callable
 
 import pymupdf as fitz
 
-from ai_provider import generate_answer
+from ai_provider import (
+    PermanentProviderError,
+    ProviderRetryExhaustedError,
+    extract_retry_after_seconds,
+    generate_answer,
+    is_retryable_error,
+    sanitize_error_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -474,26 +481,37 @@ def _call_llm_with_retry(
     prompt: str,
     max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> tuple[str, str]:
-    """Call existing ai_provider.generate_answer with exponential backoff and output validation."""
+    """Call ai_provider.generate_answer with output validation and bounded retry."""
     last_error: Exception | None = None
-    for attempt in range(1, max_retries + 1):
+    attempts = max(1, int(max_retries))
+    for attempt in range(1, attempts + 1):
         try:
             raw_text, provider = generate_answer(prompt)
             validated = _validate_llm_text(raw_text, min_words=5)
             return validated, provider
+        except (PermanentProviderError, ProviderRetryExhaustedError) as exc:
+            safe_msg = sanitize_error_message(exc)
+            logger.error("LLM generation failed permanently or exhausted retries: %s", safe_msg)
+            raise RuntimeError(f"LLM generation failed: {safe_msg}") from exc
         except Exception as exc:
             last_error = exc
+            can_retry = isinstance(exc, ValueError) or is_retryable_error(exc)
+            safe_msg = sanitize_error_message(exc)
             logger.warning(
                 "LLM call attempt %d/%d failed: %s",
                 attempt,
-                max_retries,
-                exc,
+                attempts,
+                safe_msg,
             )
-            if attempt < max_retries:
-                backoff = min(12.0, 2.0 ** attempt)
-                time.sleep(backoff)
-    logger.error("LLM generation failed after %d attempts: %s", max_retries, last_error)
-    raise RuntimeError(f"LLM generation failed after {max_retries} attempts: {last_error}")
+            if not can_retry or attempt >= attempts:
+                break
+            retry_after = extract_retry_after_seconds(exc, max_delay=12.0)
+            exp_backoff = min(12.0, 2.0 ** attempt)
+            wait_seconds = max(exp_backoff, retry_after) if retry_after is not None else exp_backoff
+            time.sleep(min(12.0, wait_seconds))
+    safe_final = sanitize_error_message(last_error)
+    logger.error("LLM generation failed after %d attempts: %s", attempts, safe_final)
+    raise RuntimeError(f"LLM generation failed after {attempts} attempts: {safe_final}")
 
 
 def _build_condense_prompt(

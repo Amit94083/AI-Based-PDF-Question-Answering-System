@@ -1,10 +1,20 @@
 
+import logging
 import os
+import threading
 import time
 import pymupdf as fitz
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+
+from ai_provider import (
+    DEFAULT_MAX_RETRIES,
+    GEMINI_OCR_TIMEOUT_MS,
+    build_gemini_http_options,
+    run_with_retry,
+    sanitize_error_message,
+)
 
 # ==========================================
 # 1. CONFIGURATION
@@ -22,19 +32,29 @@ BATCH_DELAY = 3
 DEFAULT_PDF_PATH = "sample_pdfs/pipeline_processing.pdf"
 DEFAULT_OUTPUT_FOLDER = "extracted_results"
 
+logger = logging.getLogger(__name__)
+_OCR_CLIENT_LOCK = threading.Lock()
+_CACHED_OCR_SIG: tuple[str, int, object] | None = None
 client = None
 
 
 def get_gemini_client():
-    global client
+    global client, _CACHED_OCR_SIG
 
-    if not API_KEY:
+    api_key = (API_KEY or "").strip()
+    if not api_key:
         raise ValueError(
             "GEMINI_API_KEY not found in .env file!"
         )
 
-    if client is None:
-        client = genai.Client(api_key=API_KEY)
+    sig = (api_key, GEMINI_OCR_TIMEOUT_MS, genai.Client)
+    with _OCR_CLIENT_LOCK:
+        if client is None or _CACHED_OCR_SIG != sig:
+            client = genai.Client(
+                api_key=api_key,
+                http_options=build_gemini_http_options(GEMINI_OCR_TIMEOUT_MS),
+            )
+            _CACHED_OCR_SIG = sig
 
     return client
 
@@ -86,23 +106,27 @@ def extract_page_with_gemini(image_bytes, page_number):
     ...
     """
 
-    gemini = get_gemini_client()
+    def _call_ocr():
+        gemini = get_gemini_client()
+        response = gemini.models.generate_content(
+            model=MODEL_NAME,
+            contents=[
+                prompt,
+                types.Part.from_bytes(
+                    data=image_bytes,
+                    mime_type="image/png"
+                )
+            ]
+        )
+        if not getattr(response, "text", None):
+            raise ValueError("Gemini returned an empty response.")
+        return response.text
 
-    response = gemini.models.generate_content(
-        model=MODEL_NAME,
-        contents=[
-            prompt,
-            types.Part.from_bytes(
-                data=image_bytes,
-                mime_type="image/png"
-            )
-        ]
+    return run_with_retry(
+        _call_ocr,
+        max_attempts=DEFAULT_MAX_RETRIES,
+        operation=f"Gemini Vision OCR (page {page_number})",
     )
-
-    if not response.text:
-        raise ValueError("Gemini returned an empty response.")
-
-    return response.text
 
 
 # ==========================================
@@ -241,14 +265,15 @@ def process_pdf(
                     )
 
                 except Exception as error:
+                    safe_error = sanitize_error_message(error)
 
                     failed_pages.append(
-                        (page_number, str(error))
+                        (page_number, safe_error)
                     )
 
                     print(
                         f"Page {page_number} failed: "
-                        f"{error}"
+                        f"{safe_error}"
                     )
 
                     extracted_content.append(
@@ -256,7 +281,7 @@ def process_pdf(
                         + "=" * 60
                         + f"\nPAGE {page_number}\n"
                         + "=" * 60
-                        + f"\n\n[EXTRACTION FAILED: {error}]\n"
+                        + f"\n\n[EXTRACTION FAILED: {safe_error}]\n"
                     )
 
                 if progress_callback:

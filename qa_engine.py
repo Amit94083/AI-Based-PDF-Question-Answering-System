@@ -539,6 +539,53 @@ Provide a clear, mathematically accurate answer with source page references.
 """.strip()
 
 
+def _parse_positive_page(val: Any) -> int | None:
+    """Parse a strictly positive 1-based page integer, rejecting booleans and invalid inputs."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = int(str(val).strip()) if isinstance(val, str) else int(val)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(val, float) and not val.is_integer():
+        return None
+    return num if num >= 1 else None
+
+
+def _format_batch_page_label(batch: dict[str, Any], fallback_idx: int) -> str:
+    """
+    Build a reliable batch page-range label from summary cache metadata.
+    Reads current `page_start`/`page_end`, falls back to legacy `start_page`/`end_page`,
+    `pages` list bounds, legacy `page_range` string, or `Batch N`.
+    """
+    sp = _parse_positive_page(batch.get("page_start"))
+    ep = _parse_positive_page(batch.get("page_end"))
+
+    if sp is None and ep is None:
+        sp = _parse_positive_page(batch.get("start_page"))
+        ep = _parse_positive_page(batch.get("end_page"))
+
+    if sp is None and ep is None and isinstance(batch.get("pages"), list):
+        valid_pages = [p for p in (_parse_positive_page(x) for x in batch["pages"]) if p is not None]
+        if valid_pages:
+            sp = min(valid_pages)
+            ep = max(valid_pages)
+
+    if sp is not None and ep is not None and sp <= ep:
+        return f"Page {sp}" if sp == ep else f"Pages {sp}–{ep}"
+    if sp is not None and ep is None:
+        return f"Page {sp}"
+    if ep is not None and sp is None:
+        return f"Page {ep}"
+
+    legacy_range = str(batch.get("page_range") or "").strip()
+    if legacy_range:
+        return legacy_range
+
+    b_idx = _parse_positive_page(batch.get("batch_index")) or fallback_idx
+    return f"Batch {b_idx}"
+
+
 def _extract_cached_batch_outline(
     cached_summary: dict[str, Any] | None,
     max_words: int = 900,
@@ -580,11 +627,7 @@ def _extract_cached_batch_outline(
     total_words = 0
 
     for idx, batch in enumerate(valid_batches, start=1):
-        page_label = str(batch.get("page_range") or "").strip()
-        if not page_label:
-            sp = batch.get("start_page")
-            ep = batch.get("end_page")
-            page_label = f"Pages {sp}–{ep}" if sp and ep else f"Batch {idx}"
+        page_label = _format_batch_page_label(batch, idx)
 
         raw_lines = [
             re.sub(r"\s+", " ", ln).strip()

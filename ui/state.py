@@ -15,6 +15,20 @@ from typing import Any
 import streamlit as st
 
 from app_logging import get_logger
+from db.config import get_db_session, is_postgres_mode
+from db.repositories import (
+    OwnershipViolationError,
+    clear_conversations_for_user,
+    create_conversation_for_user,
+    create_message_for_user,
+    delete_conversation_for_user,
+    delete_conversations_for_document_for_user,
+    get_conversation_for_user,
+    get_document_for_user,
+    list_conversations_for_user,
+    list_messages_for_conversation,
+    update_conversation_title_for_user,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONVERSATIONS_STORE = PROJECT_ROOT / "document_data" / "_chat_history.json"
@@ -82,9 +96,208 @@ def _save_persisted_conversations(conversations: dict[str, dict[str, Any]]) -> N
         raise
 
 
-def init_session_state() -> None:
+def _resolve_active_pg_user_id(explicit_user_id: uuid.UUID | str | None = None) -> uuid.UUID:
+    """
+    Resolve and enforce the authoritative authenticated PostgreSQL user UUID.
+    Always verifies identity via `require_authenticated_user()`.
+    Rejects malformed or mismatched `explicit_user_id` values and never trusts
+    `st.session_state` for user identity or ownership.
+    """
+    from auth.service import AuthError, require_authenticated_user
+
+    authenticated_uid = require_authenticated_user().id
+    if explicit_user_id is not None:
+        try:
+            parsed_uid = (
+                explicit_user_id
+                if isinstance(explicit_user_id, uuid.UUID)
+                else uuid.UUID(str(explicit_user_id).strip())
+            )
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("Invalid user identifier format.") from exc
+        if parsed_uid != authenticated_uid:
+            raise AuthError("Supplied user_id does not match the authenticated user.")
+    return authenticated_uid
+
+
+def _load_user_conversations_from_db(user_id: uuid.UUID) -> dict[str, dict[str, Any]]:
+    """Load all conversations and messages strictly belonging to `user_id`."""
+    loaded: dict[str, dict[str, Any]] = {}
+    with get_db_session() as session:
+        convs = list_conversations_for_user(session, user_id, limit=500)
+        for conv in convs:
+            doc = get_document_for_user(session, conv.document_id, user_id)
+            doc_name = doc.original_filename if doc is not None else "Document"
+            msgs = list_messages_for_conversation(session, conv.id, user_id)
+            cid = conv.id.hex
+            loaded[cid] = {
+                "id": cid,
+                "title": conv.title,
+                "document_id": conv.document_id.hex,
+                "document_name": doc_name,
+                "user_id": str(conv.user_id),
+                "created_at": conv.created_at.isoformat(),
+                "updated_at": conv.updated_at.isoformat(),
+                "messages": [
+                    {
+                        "role": msg.role,
+                        "content": msg.content,
+                        "sources": list(msg.sources_json or []),
+                        "provider": msg.provider,
+                        "is_error": bool(msg.is_error),
+                        "timestamp": msg.created_at.isoformat(),
+                    }
+                    for msg in msgs
+                ],
+            }
+    return loaded
+
+
+def _normalize_pg_uuid(raw_id: Any) -> str | None:
+    """Normalize a UUID string/object to lowercase 32-char canonical hex, or return None."""
+    if raw_id is None or isinstance(raw_id, bool):
+        return None
+    try:
+        text = str(raw_id).strip()
+        if not text:
+            return None
+        return uuid.UUID(text).hex
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _clear_conversation_widget_keys(conv_id: str) -> None:
+    """Remove per-conversation widget keys without clearing unrelated global state."""
+    exact_keys = {
+        f"chat_text_input_{conv_id}",
+        f"chat_input_form_{conv_id}",
+        f"recent_conv_{conv_id}",
+        f"hist_open_{conv_id}",
+        f"hist_del_{conv_id}",
+    }
+    prefixes = (
+        f"suggest_{conv_id}_",
+        f"retry_qa_{conv_id}_",
+        f"src_jump_{conv_id}_",
+        f"sum_src_jump_{conv_id}_",
+    )
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and (key in exact_keys or key.startswith(prefixes)):
+            st.session_state.pop(key, None)
+
+
+def _clear_all_conversation_widget_state() -> None:
+    """Remove transient QA actions and per-conversation widget keys cleanly."""
+    clear_transient_workspace_actions()
+    st.session_state.pop("_sync_conv_switcher", None)
+    st.session_state.pop("confirm_clear_history", None)
+    conv_prefixes = (
+        "workspace_conv_switcher_",
+        "chat_text_input_",
+        "chat_input_form_",
+        "suggest_",
+        "retry_qa_",
+        "src_jump_",
+        "sum_src_jump_",
+        "recent_conv_",
+        "hist_open_",
+        "hist_del_",
+    )
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and key.startswith(conv_prefixes):
+            st.session_state.pop(key, None)
+
+
+def reset_user_session_state() -> None:
+    """Clear all user-scoped Streamlit session state keys cleanly on logout or user switch."""
+    fixed_keys = (
+        "conversations",
+        "_conversations_owner_id",
+        "current_page",
+        "selected_document_id",
+        "active_conversation_id",
+        "viewer_page",
+        "viewer_zoom",
+        "viewer_mode",
+        "retrieval_top_k",
+        "pending_question",
+        "pending_retry_question",
+        "confirm_clear_history",
+        "history_search_query",
+        "history_search_box",
+        "docs_search_query",
+        "docs_filter_input",
+        "new_chat_notice",
+        "pending_delete_doc_id",
+        "workspace_right_tab",
+        "workspace_layout_mode",
+        "workspace_doc_switcher",
+        "trigger_full_summary",
+        "force_refresh_summary",
+        "provider_live_status",
+        "dashboard_pdf_uploader",
+        "dashboard_pdf_uploader_process_btn",
+        "dash_view_all_docs",
+        "sidebar_new_chat",
+        "sidebar_active_nav",
+        "sidebar_active_conv",
+        "sidebar_sign_out",
+        "settings_verify_providers",
+        "settings_retrieval_top_k",
+        "settings_viewer_zoom",
+        "settings_clear_btn",
+        "settings_clear_confirm",
+        "settings_clear_cancel",
+        "_sync_right_mode_doc",
+        "_sync_conv_switcher",
+        "_pdf_viewer_page",
+        "_pdf_viewer_zoom",
+        "_auth_identity_key",
+    )
+    for key in fixed_keys:
+        st.session_state.pop(key, None)
+
+    dynamic_prefixes = (
+        "ws_mode_seg_",
+        "ws_",
+        "pdf_page_num_",
+        "pdf_",
+        "workspace_conv_switcher_",
+        "chat_text_input_",
+        "chat_input_form_",
+        "src_jump_",
+        "sum_src_jump_",
+        "sum_ref_jump_",
+        "batch_jump_",
+        "suggest_",
+        "retry_qa_",
+        "retry_reduce_sum_",
+        "resume_sum_",
+        "start_sum_",
+        "regen_sum_",
+        "recent_conv_",
+        "hist_",
+        "dash_",
+        "doc_card_",
+        "nav_",
+    )
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and key.startswith(dynamic_prefixes):
+            st.session_state.pop(key, None)
+
+
+def init_session_state(user_id: uuid.UUID | str | None = None) -> None:
     """Initialize all Streamlit session state keys cleanly."""
-    if "conversations" not in st.session_state:
+    if is_postgres_mode():
+        uid = _resolve_active_pg_user_id(user_id)
+        owner_marker = str(uid)
+        if (
+            "conversations" not in st.session_state
+            or st.session_state.get("_conversations_owner_id") != owner_marker
+        ):
+            st.session_state.conversations = _load_user_conversations_from_db(uid)
+            st.session_state["_conversations_owner_id"] = owner_marker
+    elif "conversations" not in st.session_state:
         st.session_state.conversations = _load_persisted_conversations()
 
     defaults: dict[str, Any] = {
@@ -147,15 +360,54 @@ def sync_workspace_right_mode(doc_id: str | None, mode: str = "chat") -> None:
         st.session_state["_sync_right_mode_doc"] = doc_id
 
 
-def create_conversation(document: dict[str, Any]) -> dict[str, Any]:
+def create_conversation(
+    document: dict[str, Any],
+    user_id: uuid.UUID | str | None = None,
+) -> dict[str, Any]:
     """Create and activate a new conversation bound to a document."""
     doc_id = document["document_id"]
     clear_transient_workspace_actions()
-    conv_id = uuid.uuid4().hex[:12]
     now = _utc_now_iso()
+    title = f"New Chat · {document['original_filename']}"
+
+    if is_postgres_mode():
+        uid = _resolve_active_pg_user_id(user_id)
+        normalized_doc_id = _normalize_pg_uuid(doc_id)
+        if normalized_doc_id is None:
+            raise ValueError("Invalid document ID format.")
+        conv_uuid = uuid.uuid4()
+        conv_id = conv_uuid.hex
+        with get_db_session() as session:
+            db_conv = create_conversation_for_user(
+                session,
+                user_id=uid,
+                document_id=normalized_doc_id,
+                title=title,
+                conversation_id=conv_uuid,
+            )
+            now = db_conv.created_at.isoformat()
+        conv = {
+            "id": conv_id,
+            "title": title,
+            "document_id": normalized_doc_id,
+            "document_name": document["original_filename"],
+            "user_id": str(uid),
+            "created_at": now,
+            "updated_at": now,
+            "messages": [],
+        }
+        st.session_state.conversations[conv_id] = conv
+        st.session_state.active_conversation_id = conv_id
+        st.session_state.selected_document_id = normalized_doc_id
+        st.session_state["_sync_conv_switcher"] = True
+        st.session_state.viewer_page.setdefault(normalized_doc_id, 1)
+        sync_workspace_right_mode(normalized_doc_id, "chat")
+        return conv
+
+    conv_id = uuid.uuid4().hex[:12]
     conv = {
         "id": conv_id,
-        "title": f"New Chat · {document['original_filename']}",
+        "title": title,
         "document_id": doc_id,
         "document_name": document["original_filename"],
         "created_at": now,
@@ -210,17 +462,38 @@ def open_document_workspace(
 
 def open_conversation(conv_id: str) -> bool:
     """Open an existing conversation inside the Document Workspace."""
-    conv = st.session_state.conversations.get(conv_id)
-    if not conv:
-        return False
+    if is_postgres_mode():
+        uid = _resolve_active_pg_user_id()
+        canonical_conv_id = _normalize_pg_uuid(conv_id)
+        if canonical_conv_id is None:
+            return False
+
+        with get_db_session() as session:
+            db_conv = get_conversation_for_user(session, canonical_conv_id, uid)
+        if db_conv is None:
+            return False
+        canonical_conv_id = db_conv.id.hex
+        if canonical_conv_id not in st.session_state.conversations:
+            st.session_state.conversations = _load_user_conversations_from_db(uid)
+            st.session_state["_conversations_owner_id"] = str(uid)
+        conv = st.session_state.conversations.get(canonical_conv_id)
+        if not conv:
+            return False
+        target_doc_id = db_conv.document_id.hex
+    else:
+        canonical_conv_id = conv_id
+        conv = st.session_state.conversations.get(canonical_conv_id)
+        if not conv:
+            return False
+        target_doc_id = conv.get("document_id")
+
     prev_conv_id = st.session_state.get("active_conversation_id")
     prev_doc_id = st.session_state.get("selected_document_id")
-    target_doc_id = conv.get("document_id")
 
-    if prev_conv_id != conv_id or prev_doc_id != target_doc_id:
+    if prev_conv_id != canonical_conv_id or prev_doc_id != target_doc_id:
         clear_transient_workspace_actions()
 
-    st.session_state.active_conversation_id = conv_id
+    st.session_state.active_conversation_id = canonical_conv_id
     st.session_state.selected_document_id = target_doc_id
     st.session_state.current_page = "Workspace"
     st.session_state["_sync_conv_switcher"] = True
@@ -237,13 +510,74 @@ def append_message(
     sources: list[dict[str, Any]] | None = None,
     provider: str | None = None,
     is_error: bool = False,
+    user_id: uuid.UUID | str | None = None,
 ) -> None:
     """Append a message to a conversation and persist it."""
+    now = _utc_now_iso()
+
+    if is_postgres_mode():
+        uid = _resolve_active_pg_user_id(user_id)
+        canonical_conv_id = _normalize_pg_uuid(conv_id)
+        if canonical_conv_id is None:
+            raise ValueError("Invalid conversation ID format.")
+
+        new_title: str | None = None
+        with get_db_session() as session:
+            owned_conv = get_conversation_for_user(session, canonical_conv_id, uid)
+            if owned_conv is None:
+                raise OwnershipViolationError(
+                    "Conversation does not exist or belongs to another user."
+                )
+
+            prior_msgs = list_messages_for_conversation(session, canonical_conv_id, uid)
+            if role == "user" and not any(m.role == "user" for m in prior_msgs):
+                clean = " ".join(content.strip().split())
+                new_title = clean[:52] + ("..." if len(clean) > 52 else "")
+
+            db_msg = create_message_for_user(
+                session,
+                user_id=uid,
+                conversation_id=canonical_conv_id,
+                role=role,
+                content=content,
+                sources_json=sources or [],
+                provider=provider,
+                is_error=bool(is_error),
+            )
+            now = db_msg.created_at.isoformat()
+            if new_title is not None:
+                update_conversation_title_for_user(session, canonical_conv_id, uid, new_title)
+
+        if canonical_conv_id not in st.session_state.conversations:
+            st.session_state.conversations = _load_user_conversations_from_db(uid)
+            st.session_state["_conversations_owner_id"] = str(uid)
+        else:
+            conv = st.session_state.conversations[canonical_conv_id]
+            conv["messages"].append(
+                {
+                    "role": role,
+                    "content": content,
+                    "sources": sources or [],
+                    "provider": provider,
+                    "is_error": bool(is_error),
+                    "timestamp": now,
+                }
+            )
+            conv["updated_at"] = now
+            if new_title is not None:
+                conv["title"] = new_title
+        return
+
     conv = st.session_state.conversations.get(conv_id)
     if not conv:
         return
 
-    now = _utc_now_iso()
+    new_title = None
+    existing_user_msgs = [m for m in conv["messages"] if m.get("role") == "user"]
+    if role == "user" and len(existing_user_msgs) == 0:
+        clean = " ".join(content.strip().split())
+        new_title = clean[:52] + ("..." if len(clean) > 52 else "")
+
     conv["messages"].append(
         {
             "role": role,
@@ -256,27 +590,74 @@ def append_message(
     )
     conv["updated_at"] = now
 
-    # Auto-title conversation from the first user prompt
-    if role == "user":
-        user_msgs = [m for m in conv["messages"] if m.get("role") == "user"]
-        if len(user_msgs) == 1:
-            clean = " ".join(content.strip().split())
-            conv["title"] = clean[:52] + ("..." if len(clean) > 52 else "")
+    if new_title is not None:
+        conv["title"] = new_title
 
     _save_persisted_conversations(st.session_state.conversations)
 
 
-def delete_conversation(conv_id: str) -> None:
+def delete_conversation(
+    conv_id: str,
+    user_id: uuid.UUID | str | None = None,
+) -> bool:
     """Delete a single conversation by ID."""
+    if is_postgres_mode():
+        uid = _resolve_active_pg_user_id(user_id)
+        canonical_conv_id = _normalize_pg_uuid(conv_id)
+        if canonical_conv_id is None:
+            return False
+
+        with get_db_session() as session:
+            deleted = delete_conversation_for_user(session, canonical_conv_id, uid)
+
+        if deleted:
+            st.session_state.conversations.pop(canonical_conv_id, None)
+            _clear_conversation_widget_keys(canonical_conv_id)
+            active_cid = st.session_state.get("active_conversation_id")
+            if active_cid == canonical_conv_id or _normalize_pg_uuid(active_cid) == canonical_conv_id:
+                st.session_state.active_conversation_id = None
+        return deleted
+
     if conv_id in st.session_state.conversations:
         del st.session_state.conversations[conv_id]
+        _clear_conversation_widget_keys(conv_id)
         if st.session_state.active_conversation_id == conv_id:
             st.session_state.active_conversation_id = None
         _save_persisted_conversations(st.session_state.conversations)
+        return True
+    return False
 
 
-def delete_conversations_for_document(doc_id: str) -> None:
+def delete_conversations_for_document(
+    doc_id: str,
+    user_id: uuid.UUID | str | None = None,
+) -> int:
     """Remove conversations tied to a deleted document."""
+    if is_postgres_mode():
+        uid = _resolve_active_pg_user_id(user_id)
+        normalized_doc = _normalize_pg_uuid(doc_id)
+        if normalized_doc is None:
+            return 0
+
+        with get_db_session() as session:
+            deleted_count = delete_conversations_for_document_for_user(session, normalized_doc, uid)
+
+        to_remove = [
+            cid
+            for cid, conv in st.session_state.conversations.items()
+            if _normalize_pg_uuid(conv.get("document_id")) == normalized_doc
+            or conv.get("document_id") == doc_id
+        ]
+        for cid in to_remove:
+            del st.session_state.conversations[cid]
+            _clear_conversation_widget_keys(cid)
+        active_cid = st.session_state.get("active_conversation_id")
+        if active_cid in to_remove or _normalize_pg_uuid(active_cid) in to_remove:
+            st.session_state.active_conversation_id = None
+        st.session_state.pop(f"workspace_conv_switcher_{normalized_doc}", None)
+        st.session_state.pop(f"ws_mode_seg_{normalized_doc}", None)
+        return deleted_count
+
     to_remove = [
         cid
         for cid, conv in st.session_state.conversations.items()
@@ -284,16 +665,30 @@ def delete_conversations_for_document(doc_id: str) -> None:
     ]
     for cid in to_remove:
         del st.session_state.conversations[cid]
+        _clear_conversation_widget_keys(cid)
     if st.session_state.active_conversation_id in to_remove:
         st.session_state.active_conversation_id = None
+    st.session_state.pop(f"workspace_conv_switcher_{doc_id}", None)
+    st.session_state.pop(f"ws_mode_seg_{doc_id}", None)
     if to_remove:
         _save_persisted_conversations(st.session_state.conversations)
+    return len(to_remove)
 
 
-def clear_all_conversations() -> None:
-    """Delete all conversations from memory and disk."""
+def clear_all_conversations(user_id: uuid.UUID | str | None = None) -> None:
+    """Delete all conversations from memory and active store."""
+    if is_postgres_mode():
+        uid = _resolve_active_pg_user_id(user_id)
+        with get_db_session() as session:
+            clear_conversations_for_user(session, uid)
+        st.session_state.conversations = {}
+        st.session_state.active_conversation_id = None
+        _clear_all_conversation_widget_state()
+        return
+
     st.session_state.conversations = {}
     st.session_state.active_conversation_id = None
+    _clear_all_conversation_widget_state()
     _save_persisted_conversations({})
 
 

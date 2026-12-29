@@ -74,12 +74,15 @@ def render_documents_page(documents: list[dict[str, Any]]) -> None:
     cols = st.columns(2, gap="medium")
     for idx, doc in enumerate(filtered):
         doc_id = doc["document_id"]
-        file_size = format_file_size(doc.get("pdf_path", ""))
+        file_size = format_file_size(doc.get("pdf_path", ""), document_id=doc_id)
         upload_date = format_date_short(doc.get("created_at"))
         total_pages = doc.get("total_pages", 0)
         total_chunks = doc.get("total_chunks", 0)
         status_raw = str(doc.get("status", "completed")).capitalize()
-        index_ok = check_document_index_exists(doc.get("storage_dir", ""))
+        index_ok = check_document_index_exists(
+            doc.get("storage_dir", ""),
+            document_id=doc_id,
+        )
 
         status_pill = (
             f'<span class="status-pill status-pill-success">'
@@ -161,15 +164,21 @@ def render_documents_page(documents: list[dict[str, Any]]) -> None:
                             key=f"doc_card_confirm_del_{doc_id}",
                         ):
                             try:
-                                remove_document(doc_id)
+                                removed_physically = remove_document(doc_id)
                                 delete_conversations_for_document(doc_id)
                                 if st.session_state.get("selected_document_id") == doc_id:
                                     st.session_state.selected_document_id = None
                                 st.session_state.pending_delete_doc_id = None
-                                st.toast(
-                                    f"Deleted {doc['original_filename']}.",
-                                    icon=":material/delete:",
-                                )
+                                if removed_physically:
+                                    st.toast(
+                                        f"Deleted {doc['original_filename']}.",
+                                        icon=":material/delete:",
+                                    )
+                                else:
+                                    st.toast(
+                                        f"Removed {doc['original_filename']} from your library; physical cleanup was queued for recovery.",
+                                        icon=":material/warning:",
+                                    )
                                 st.rerun()
                             except Exception as exc:
                                 st.error(log_and_format_error("document deletion", exc))

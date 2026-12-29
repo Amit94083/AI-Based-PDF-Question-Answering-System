@@ -138,7 +138,7 @@ def render_dashboard(documents: list[dict[str, Any]]) -> None:
 
     for doc in documents[:4]:
         doc_id = doc["document_id"]
-        file_size = format_file_size(doc.get("pdf_path", ""))
+        file_size = format_file_size(doc.get("pdf_path", ""), document_id=doc_id)
         date_str = format_date_short(doc.get("created_at"))
         file_svg = lucide_icon("file-text", size=18, color="#6366F1")
 

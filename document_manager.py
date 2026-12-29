@@ -106,26 +106,127 @@ def _sanitize_pdf_filename(raw_name: str | None) -> str:
     return basename
 
 
-def _has_symlink_component(path: Path, base: Path) -> bool:
-    """Check whether `path` or any existing ancestor under `base` is a symlink."""
+def _is_link_or_junction(target: Path) -> bool:
+    """Return True if `target` is a symlink or NTFS directory junction."""
     try:
-        if path.is_symlink():
+        if target.is_symlink():
+            return True
+        is_junction_fn = getattr(target, "is_junction", None)
+        if callable(is_junction_fn) and is_junction_fn():
             return True
     except OSError:
         return True
-
-    curr = path
-    base_resolved = base.resolve(strict=False)
-    while curr != base and curr != curr.parent:
-        try:
-            if curr.is_symlink():
-                return True
-        except OSError:
-            return True
-        if curr.resolve(strict=False) == base_resolved:
-            break
-        curr = curr.parent
     return False
+
+
+def _storage_root_ancestors(base: Path) -> list[Path]:
+    """
+    Return `base` plus managed storage roots/ancestors between `PROJECT_ROOT`
+    (or active storage root parent) and `base` that must be verified link-free.
+    """
+    base_abs = Path(os.path.abspath(str(base)))
+    proj_abs = Path(os.path.abspath(str(PROJECT_ROOT)))
+    docs_abs = Path(os.path.abspath(str(DOCUMENTS_FOLDER)))
+    data_abs = Path(os.path.abspath(str(DOCUMENT_DATA_FOLDER)))
+
+    stop_anchor: Path | None = None
+    for anchor in (proj_abs, data_abs.parent, docs_abs.parent, base_abs.parent):
+        if base_abs == anchor or base_abs.is_relative_to(anchor):
+            stop_anchor = anchor
+            break
+
+    ancestors: list[Path] = [base_abs]
+    curr = base_abs
+    while stop_anchor is not None and curr != stop_anchor and curr != curr.parent:
+        curr = curr.parent
+        ancestors.append(curr)
+    return ancestors
+
+
+def _has_symlink_component(path: Path, base: Path) -> bool:
+    """
+    Check whether `path`, any intermediate component down to `base`, `base` itself,
+    or managed storage ancestors above `base` is a symbolic link or NTFS junction.
+    Uses lexical paths (`os.path.abspath`) before checking links so resolving an
+    unsafe root cannot mask itself.
+    """
+    base_abs = Path(os.path.abspath(str(base)))
+    curr = Path(os.path.abspath(str(path)))
+
+    if _is_link_or_junction(curr):
+        return True
+
+    while curr != base_abs and curr != curr.parent:
+        if _is_link_or_junction(curr):
+            return True
+        curr = curr.parent
+
+    for ancestor in _storage_root_ancestors(base_abs):
+        if _is_link_or_junction(ancestor):
+            return True
+
+    return False
+
+
+def _validate_directory_tree_no_links(
+    target_dir: Path,
+    allowed_parent: Path,
+    *,
+    require_prefix: str | None = None,
+) -> Path:
+    """
+    Verify `target_dir` sits strictly inside `allowed_parent` with zero symlinks
+    or junctions anywhere in its ancestors OR recursively inside its directory tree.
+    """
+    safe_dir = resolve_managed_path(
+        target_dir,
+        allowed_parent,
+        require_prefix=require_prefix,
+    )
+    if not safe_dir.exists():
+        return safe_dir
+    if not safe_dir.is_dir():
+        raise PDFValidationError("Expected a managed directory for cleanup.")
+
+    for dirpath, dirnames, filenames in os.walk(safe_dir, topdown=True, followlinks=False):
+        dir_p = Path(dirpath)
+        if _is_link_or_junction(dir_p):
+            raise PDFValidationError(
+                "Refusing recursive deletion: symbolic link or junction detected in directory tree."
+            )
+        for dname in dirnames:
+            sub_p = dir_p / dname
+            if _is_link_or_junction(sub_p):
+                raise PDFValidationError(
+                    "Refusing recursive deletion: symbolic link or junction detected inside directory."
+                )
+        for fname in filenames:
+            file_p = dir_p / fname
+            if _is_link_or_junction(file_p):
+                raise PDFValidationError(
+                    "Refusing recursive deletion: symbolic link detected inside directory."
+                )
+
+    return safe_dir
+
+
+def _safe_rmtree_managed(
+    target_dir: Path,
+    allowed_parent: Path,
+    *,
+    require_prefix: str | None = None,
+) -> bool:
+    """Validate containment and inspect the full tree for links before removing `target_dir`."""
+    safe_dir = _validate_directory_tree_no_links(
+        target_dir,
+        allowed_parent,
+        require_prefix=require_prefix,
+    )
+    if not safe_dir.exists():
+        return False
+    invalidate_vector_database_cache(safe_dir)
+    shutil.rmtree(safe_dir)
+    return True
 
 
 def resolve_managed_path(
@@ -135,9 +236,9 @@ def resolve_managed_path(
     require_prefix: str | None = None,
 ) -> Path:
     """
-    Resolve `raw_path` relative to `PROJECT_ROOT` (or `allowed_dir.parent`) and
-    enforce strict containment strictly inside `allowed_dir`, rejecting symlinks,
-    traversal escapes, and directory-root deletion targets.
+    Validate lexical containment, reject symlinks/junctions across `allowed_dir`,
+    storage-root ancestors, and candidate components FIRST, then confirm canonical
+    resolved containment inside `allowed_dir`.
     """
     if raw_path is None:
         raise PDFValidationError("Managed path is missing.")
@@ -145,25 +246,29 @@ def resolve_managed_path(
     if not raw_str or "\x00" in raw_str:
         raise PDFValidationError("Invalid managed file path.")
 
-    allowed_resolved = allowed_dir.resolve(strict=False)
+    allowed_abs = Path(os.path.abspath(str(allowed_dir)))
     candidate_input = Path(raw_str)
 
     if candidate_input.is_absolute():
-        candidate_raw = candidate_input
+        candidate_abs = Path(os.path.abspath(str(candidate_input)))
     else:
-        # Support both project-relative ("documents/...") and test-root-relative paths
-        parent_anchor = allowed_dir.parent
-        under_parent = parent_anchor / candidate_input
-        under_project = PROJECT_ROOT / candidate_input
-        if under_parent.resolve(strict=False).is_relative_to(allowed_resolved):
-            candidate_raw = under_parent
+        # Support both project-relative ("documents/...") and test-root-relative paths lexically
+        parent_anchor = allowed_abs.parent
+        under_parent_abs = Path(os.path.abspath(str(parent_anchor / candidate_input)))
+        under_project_abs = Path(os.path.abspath(str(PROJECT_ROOT / candidate_input)))
+        if under_parent_abs.is_relative_to(allowed_abs):
+            candidate_abs = under_parent_abs
         else:
-            candidate_raw = under_project
+            candidate_abs = under_project_abs
 
-    if _has_symlink_component(candidate_raw, allowed_dir):
+    if _has_symlink_component(candidate_abs, allowed_abs):
         raise PDFValidationError("Symbolic link paths are not permitted in managed storage.")
 
-    resolved = candidate_raw.resolve(strict=False)
+    if candidate_abs == allowed_abs or not candidate_abs.is_relative_to(allowed_abs):
+        raise PDFValidationError("Path escapes managed storage boundaries.")
+
+    allowed_resolved = allowed_abs.resolve(strict=False)
+    resolved = candidate_abs.resolve(strict=False)
     if resolved == allowed_resolved or not resolved.is_relative_to(allowed_resolved):
         raise PDFValidationError("Path escapes managed storage boundaries.")
 
@@ -311,26 +416,77 @@ def _atomic_write_bytes(dest_path: Path, data: bytes) -> None:
         raise
 
 
-def save_uploaded_pdf(uploaded_file: Any) -> dict[str, Any]:
+def get_tenant_root_dir(tenant_user_id: uuid.UUID | str) -> Path:
+    """Return the validated storage root directory for an authenticated PostgreSQL tenant."""
+    tenant_hex = uuid.UUID(str(tenant_user_id)).hex
+    tenants_base = resolve_managed_path(
+        DOCUMENT_DATA_FOLDER / "tenants",
+        DOCUMENT_DATA_FOLDER,
+        require_prefix="tenants",
+    )
+    tenants_base.mkdir(parents=True, exist_ok=True)
+    tenant_root = resolve_managed_path(
+        tenants_base / tenant_hex,
+        tenants_base,
+        require_prefix=tenant_hex,
+    )
+    tenant_root.mkdir(parents=True, exist_ok=True)
+    return tenant_root
+
+
+def get_tenant_document_dir(
+    tenant_user_id: uuid.UUID | str,
+    document_id: uuid.UUID | str,
+) -> Path:
+    """Return the validated unique directory for a tenant's document and artifacts."""
+    tenant_root = get_tenant_root_dir(tenant_user_id)
+    doc_hex = uuid.UUID(str(document_id)).hex
+    return resolve_managed_path(
+        tenant_root / doc_hex,
+        tenant_root,
+        require_prefix=doc_hex,
+    )
+
+
+def save_uploaded_pdf(
+    uploaded_file: Any,
+    *,
+    tenant_user_id: uuid.UUID | str | None = None,
+    document_id: uuid.UUID | str | None = None,
+) -> dict[str, Any]:
     """
-    Validate and atomically save an uploaded PDF inside `DOCUMENTS_FOLDER`.
-    Returns dict with `document_id`, `pdf_path`, `original_filename`, and `validated_pages`.
+    Validate and atomically save an uploaded PDF.
+    - When `tenant_user_id` is None (local mode): saves in `DOCUMENTS_FOLDER`.
+    - When `tenant_user_id` is provided (PostgreSQL mode): saves inside the
+      tenant-and-document-isolated namespace `document_data/tenants/<uid>/<doc_id>/`.
     """
     original_filename, file_bytes, total_pages = validate_uploaded_pdf(uploaded_file)
 
-    document_id = uuid.uuid4().hex
-    saved_filename = f"{document_id}_{original_filename}"
-    DOCUMENTS_FOLDER.mkdir(parents=True, exist_ok=True)
-    pdf_path = resolve_managed_path(
-        DOCUMENTS_FOLDER / saved_filename,
-        DOCUMENTS_FOLDER,
-        require_prefix=f"{document_id}_",
-    )
+    doc_hex = uuid.UUID(str(document_id)).hex if document_id is not None else uuid.uuid4().hex
+    saved_filename = f"{doc_hex}_{original_filename}"
+
+    if tenant_user_id is not None:
+        doc_dir = get_tenant_document_dir(tenant_user_id, doc_hex)
+        if doc_dir.exists():
+            raise PDFValidationError("Document storage namespace already exists.")
+        doc_dir.mkdir(parents=True, exist_ok=False)
+        pdf_path = resolve_managed_path(
+            doc_dir / saved_filename,
+            doc_dir,
+            require_prefix=f"{doc_hex}_",
+        )
+    else:
+        DOCUMENTS_FOLDER.mkdir(parents=True, exist_ok=True)
+        pdf_path = resolve_managed_path(
+            DOCUMENTS_FOLDER / saved_filename,
+            DOCUMENTS_FOLDER,
+            require_prefix=f"{doc_hex}_",
+        )
 
     _atomic_write_bytes(pdf_path, file_bytes)
 
     return {
-        "document_id": document_id,
+        "document_id": doc_hex,
         "pdf_path": str(pdf_path),
         "original_filename": original_filename,
         "validated_pages": total_pages,
@@ -344,26 +500,33 @@ def save_uploaded_pdf(uploaded_file: Any) -> dict[str, Any]:
 def process_document(
     uploaded_file: Any,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    *,
+    tenant_user_id: uuid.UUID | str | None = None,
 ) -> dict[str, Any]:
     """
     Complete document processing workflow:
-    1. Validate and save uploaded PDF cleanly before creating storage_dir.
+    1. Validate and save uploaded PDF cleanly before running OCR.
     2. Extract text using Gemini Vision OCR.
     3. Generate embeddings and build isolated FAISS database.
-    4. Save document metadata.
+    4. Save document metadata inside the assigned directory.
     """
-    saved_document = save_uploaded_pdf(uploaded_file)
+    saved_document = save_uploaded_pdf(uploaded_file, tenant_user_id=tenant_user_id)
 
     document_id = saved_document["document_id"]
     pdf_path = Path(saved_document["pdf_path"])
     original_filename = saved_document["original_filename"]
 
-    DOCUMENT_DATA_FOLDER.mkdir(parents=True, exist_ok=True)
-    storage_dir = resolve_managed_path(
-        DOCUMENT_DATA_FOLDER / document_id,
-        DOCUMENT_DATA_FOLDER,
-        require_prefix=document_id,
-    )
+    if tenant_user_id is not None:
+        tenant_root = get_tenant_root_dir(tenant_user_id)
+        storage_dir = get_tenant_document_dir(tenant_user_id, document_id)
+    else:
+        DOCUMENT_DATA_FOLDER.mkdir(parents=True, exist_ok=True)
+        tenant_root = DOCUMENT_DATA_FOLDER
+        storage_dir = resolve_managed_path(
+            DOCUMENT_DATA_FOLDER / document_id,
+            DOCUMENT_DATA_FOLDER,
+            require_prefix=document_id,
+        )
 
     try:
         logger.info(
@@ -402,8 +565,14 @@ def process_document(
             "created_at": datetime.now(timezone.utc).isoformat(),
             "status": "completed",
         }
+        if tenant_user_id is not None:
+            metadata["user_id"] = str(uuid.UUID(str(tenant_user_id)))
 
-        metadata_path = storage_dir / "metadata.json"
+        metadata_path = resolve_managed_path(
+            storage_dir / "metadata.json",
+            storage_dir,
+            require_prefix="metadata.json",
+        )
         _atomic_write_bytes(
             metadata_path,
             json.dumps(metadata, ensure_ascii=False, indent=4).encode("utf-8"),
@@ -422,6 +591,17 @@ def process_document(
             document_id,
             sanitize_error_message(exc),
         )
+        if tenant_user_id is not None:
+            try:
+                _safe_rmtree_managed(
+                    storage_dir,
+                    tenant_root,
+                    require_prefix=document_id,
+                )
+            except Exception:
+                pass
+            raise
+
         try:
             safe_pdf = resolve_managed_path(
                 pdf_path,
@@ -434,14 +614,11 @@ def process_document(
             pass
 
         try:
-            safe_dir = resolve_managed_path(
+            _safe_rmtree_managed(
                 storage_dir,
                 DOCUMENT_DATA_FOLDER,
                 require_prefix=document_id,
             )
-            invalidate_vector_database_cache(safe_dir)
-            if safe_dir.exists():
-                shutil.rmtree(safe_dir)
         except Exception:
             pass
 
@@ -456,11 +633,11 @@ def get_all_documents() -> list[dict[str, Any]]:
     """Return metadata of all successfully processed PDFs."""
     documents: list[dict[str, Any]] = []
 
-    if not DOCUMENT_DATA_FOLDER.exists():
+    if not DOCUMENT_DATA_FOLDER.exists() or _is_link_or_junction(DOCUMENT_DATA_FOLDER):
         return documents
 
     for folder in DOCUMENT_DATA_FOLDER.iterdir():
-        if not folder.is_dir() or folder.is_symlink():
+        if not folder.is_dir() or _is_link_or_junction(folder):
             continue
 
         try:
@@ -468,7 +645,15 @@ def get_all_documents() -> list[dict[str, Any]]:
         except (ValueError, TypeError, AttributeError):
             continue
 
-        metadata_path = folder / "metadata.json"
+        try:
+            metadata_path = resolve_managed_path(
+                folder / "metadata.json",
+                folder,
+                require_prefix="metadata.json",
+            )
+        except PDFValidationError:
+            continue
+
         if not metadata_path.exists():
             continue
 
@@ -500,10 +685,14 @@ def get_document(document_id: str) -> dict[str, Any] | None:
             DOCUMENT_DATA_FOLDER,
             require_prefix=normalized_id,
         )
+        metadata_path = resolve_managed_path(
+            storage_dir / "metadata.json",
+            storage_dir,
+            require_prefix="metadata.json",
+        )
     except PDFValidationError:
         return None
 
-    metadata_path = storage_dir / "metadata.json"
     if not metadata_path.exists():
         return None
 
@@ -527,27 +716,84 @@ def delete_document(document_id: str) -> bool:
         DOCUMENT_DATA_FOLDER,
         require_prefix=normalized_id,
     )
-    metadata_path = storage_dir / "metadata.json"
+    metadata_path = resolve_managed_path(
+        storage_dir / "metadata.json",
+        storage_dir,
+        require_prefix="metadata.json",
+    )
     if not metadata_path.exists():
         raise FileNotFoundError("Document not found.")
 
     with open(metadata_path, "r", encoding="utf-8") as file:
         raw_meta = json.load(file)
 
-    raw_pdf_path = raw_meta.get("pdf_path")
+    safe_pdf_path: Path | None = None
+    raw_pdf_path = raw_meta.get("pdf_path") if isinstance(raw_meta, dict) else None
     if raw_pdf_path:
-        # Validate against tampering BEFORE deleting anything
+        # Validate PDF path containment before deleting any files
         safe_pdf_path = resolve_managed_path(
             raw_pdf_path,
             DOCUMENTS_FOLDER,
             require_prefix=f"{normalized_id}_",
         )
-        if safe_pdf_path.exists():
-            safe_pdf_path.unlink()
 
-    invalidate_vector_database_cache(storage_dir)
-    if storage_dir.exists():
-        shutil.rmtree(storage_dir)
+    # Validate the complete storage directory tree before deleting the PDF or artifacts
+    _validate_directory_tree_no_links(
+        storage_dir,
+        DOCUMENT_DATA_FOLDER,
+        require_prefix=normalized_id,
+    )
+
+    if safe_pdf_path is not None and safe_pdf_path.exists():
+        safe_pdf_path.unlink()
+
+    _safe_rmtree_managed(
+        storage_dir,
+        DOCUMENT_DATA_FOLDER,
+        require_prefix=normalized_id,
+    )
 
     logger.info("Deleted document %s cleanly.", normalized_id)
     return True
+
+
+def delete_tenant_document_files(
+    tenant_user_id: uuid.UUID | str,
+    document_id: uuid.UUID | str,
+    *,
+    expected_pdf_path: str | Path | None = None,
+    expected_storage_dir: str | Path | None = None,
+) -> bool:
+    """
+    Safely delete physical files belonging to an owned PostgreSQL tenant document.
+    Validates strict path containment and inspects the entire directory tree for
+    symbolic links or Windows junctions before removing anything.
+    """
+    doc_hex = uuid.UUID(str(document_id)).hex
+    tenant_root = get_tenant_root_dir(tenant_user_id)
+    assigned_dir = get_tenant_document_dir(tenant_user_id, doc_hex)
+
+    if expected_storage_dir:
+        resolved_storage = resolve_managed_path(
+            expected_storage_dir,
+            tenant_root,
+            require_prefix=doc_hex,
+        )
+        if resolved_storage != assigned_dir:
+            raise PDFValidationError("Document storage directory escapes assigned tenant namespace.")
+
+    if expected_pdf_path:
+        resolve_managed_path(
+            expected_pdf_path,
+            assigned_dir,
+            require_prefix=f"{doc_hex}_",
+        )
+
+    removed = _safe_rmtree_managed(
+        assigned_dir,
+        tenant_root,
+        require_prefix=doc_hex,
+    )
+    if removed:
+        logger.info("Deleted tenant document directory %s cleanly.", doc_hex)
+    return removed

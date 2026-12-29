@@ -12,6 +12,7 @@ from typing import Any
 
 import streamlit as st
 
+from db.config import is_postgres_mode
 from ui.components.common import render_empty_state
 from ui.services import (
     ask_document_question,
@@ -127,8 +128,8 @@ def _render_pdf_viewer_column(doc: dict[str, Any]) -> None:
         zoom = 1.0
         st.session_state.viewer_zoom = zoom
 
-    index_ok = check_document_index_exists(doc.get("storage_dir", ""))
-    file_size = format_file_size(doc.get("pdf_path", ""))
+    index_ok = check_document_index_exists(doc.get("storage_dir", ""), document_id=doc_id)
+    file_size = format_file_size(doc.get("pdf_path", ""), document_id=doc_id)
     file_svg = lucide_icon("file-text", size=17, color="#6366F1")
 
     status_pill = (
@@ -260,7 +261,12 @@ def _render_pdf_viewer_column(doc: dict[str, Any]) -> None:
     # Scrollable PDF Viewport (adaptive height via .st-key-ws_pdf_viewport)
     with st.container(key="ws_pdf_viewport", height=560, border=True):
         if st.session_state.get("viewer_mode", "pdf") == "pdf":
-            png_bytes = render_pdf_page(doc.get("pdf_path", ""), current_page, zoom=zoom)
+            png_bytes = render_pdf_page(
+                doc.get("pdf_path", ""),
+                current_page,
+                zoom=zoom,
+                document_id=doc_id,
+            )
             if png_bytes:
                 img_width: str | int = "stretch" if zoom == 1.0 else int(560 * zoom)
                 st.image(png_bytes, width=img_width)
@@ -268,8 +274,8 @@ def _render_pdf_viewer_column(doc: dict[str, Any]) -> None:
                 st.warning("PDF file could not be loaded from disk.")
         else:
             storage_dir = doc.get("storage_dir", "")
-            failed_map = get_failed_ocr_pages(storage_dir)
-            extracted = get_extracted_page_text(storage_dir, current_page)
+            failed_map = get_failed_ocr_pages(storage_dir, document_id=doc_id)
+            extracted = get_extracted_page_text(storage_dir, current_page, document_id=doc_id)
             if current_page in failed_map:
                 st.warning(
                     f"Page {current_page} failed OCR extraction and is unavailable in OCR Text view."
@@ -294,11 +300,14 @@ def _process_user_question(
     top_k = int(st.session_state.get("retrieval_top_k", 4))
 
     try:
-        result = ask_document_question(
-            question=question_text,
-            storage_dir=doc["storage_dir"],
-            top_k=top_k,
-        )
+        qa_kwargs: dict[str, Any] = {
+            "question": question_text,
+            "storage_dir": doc["storage_dir"],
+            "top_k": top_k,
+        }
+        if is_postgres_mode():
+            qa_kwargs["document_id"] = doc.get("document_id")
+        result = ask_document_question(**qa_kwargs)
         provider_used = result.get("provider")
         if provider_used:
             live_map = st.session_state.setdefault("provider_live_status", {})
@@ -332,7 +341,11 @@ def _render_full_summary_panel(doc: dict[str, Any]) -> None:
     total_pages = max(1, int(doc.get("total_pages", 1)))
 
     try:
-        coverage = inspect_document_coverage(storage_dir, pdf_path=pdf_path)
+        coverage = inspect_document_coverage(
+            storage_dir,
+            pdf_path=pdf_path,
+            document_id=doc_id,
+        )
     except Exception as exc:
         st.error(log_and_format_error("document coverage check", exc))
         return
@@ -342,7 +355,7 @@ def _render_full_summary_panel(doc: dict[str, Any]) -> None:
     failed_ocr = coverage["failed_pages"]
     empty_pages = coverage["empty_pages"]
 
-    cached = get_cached_document_summary(storage_dir)
+    cached = get_cached_document_summary(storage_dir, document_id=doc_id)
     cache_status = cached.get("status") if cached else None
     is_partial = bool(cached and cache_status == "partial")
     is_reduce_failed = bool(cached and cache_status == "reduce_failed")
@@ -492,6 +505,7 @@ def _render_full_summary_panel(doc: dict[str, Any]) -> None:
                     pdf_path=pdf_path,
                     force_refresh=force_refresh,
                     progress_callback=on_sum_progress,
+                    document_id=doc_id,
                 )
             res_status = result.get("status")
             tot_b = max(1, int(result.get("total_batches", 1)))
@@ -545,7 +559,7 @@ def _render_full_summary_panel(doc: dict[str, Any]) -> None:
             status_slot.empty()
             metrics_slot.empty()
             st.error(log_and_format_error("document summarization", exc))
-            cached = get_cached_document_summary(storage_dir)
+            cached = get_cached_document_summary(storage_dir, document_id=doc_id)
 
     # Display summary results (completed or partial)
     with st.container(key="ws_summary_stream", height=510, border=True):
@@ -831,7 +845,9 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
                         st.rerun()
 
         # Compute failed OCR page set once per rerun instead of inside each assistant bubble
-        failed_ocr_set = set(get_failed_ocr_pages(doc.get("storage_dir", "")).keys())
+        failed_ocr_set = set(
+            get_failed_ocr_pages(doc.get("storage_dir", ""), document_id=doc_id).keys()
+        )
 
         # Conversation Messages
         for msg_idx, msg in enumerate(messages):
@@ -960,6 +976,7 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
                             page_nums,
                             query=query_for_msg,
                             sources=retrieved_sources,
+                            document_id=doc_id,
                         )
                         if excerpts:
                             with st.expander("View referenced excerpts"):

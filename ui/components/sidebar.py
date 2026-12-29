@@ -10,6 +10,7 @@ from typing import Any
 
 import streamlit as st
 
+from auth.service import logout_current_user
 from ui.services import get_system_health
 from ui.state import (
     APP_VERSION,
@@ -20,7 +21,10 @@ from ui.state import (
 from ui.theme import lucide_icon
 
 
-def render_sidebar(documents: list[dict[str, Any]]) -> None:
+def render_sidebar(
+    documents: list[dict[str, Any]],
+    current_user: Any | None = None,
+) -> None:
     """Render the dark SaaS navigation sidebar consistently across all pages."""
     docs_by_id = {doc["document_id"]: doc for doc in documents}
     health = get_system_health()
@@ -170,20 +174,37 @@ def render_sidebar(documents: list[dict[str, Any]]) -> None:
             dot_color = "#F59E0B"
 
         user_svg = lucide_icon("user", size=15, color="#E5E7EB")
+        if current_user is not None:
+            display_name = getattr(current_user, "full_name", "") or "Signed-in User"
+            sub_label = getattr(current_user, "email", "") or ""
+            role_tag = str(getattr(current_user, "role", "user")).upper()
+        else:
+            display_name = "Workspace User"
+            sub_label = "Local RAG Workspace"
+            role_tag = ""
+
+        role_badge_html = (
+            f'<span style="font-size:0.62rem;font-weight:700;padding:2px 6px;border-radius:999px;background:rgba(99,102,241,0.22);color:#C7D2FE;letter-spacing:0.03em;">{html.escape(role_tag)}</span>'
+            if role_tag
+            else ""
+        )
 
         st.html(
             f"""
             <div style="background:rgba(255,255,255,0.04);border:1px solid #1F2937;border-radius:12px;padding:0.72rem 0.85rem;">
                 <div style="display:flex;align-items:center;gap:10px;margin-bottom:0.55rem;">
-                    <div style="width:31px;height:31px;border-radius:50%;background:rgba(99,102,241,0.22);border:1px solid rgba(99,102,241,0.45);display:flex;align-items:center;justify-content:center;">
+                    <div style="width:31px;height:31px;border-radius:50%;background:rgba(99,102,241,0.22);border:1px solid rgba(99,102,241,0.45);display:flex;align-items:center;justify-content:center;flex-shrink:0;">
                         {user_svg}
                     </div>
-                    <div style="min-width:0;">
-                        <div style="font-size:0.82rem;font-weight:600;color:#F9FAFB;line-height:1.2;">
-                            Workspace User
+                    <div style="min-width:0;flex:1;">
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                            <div style="font-size:0.82rem;font-weight:600;color:#F9FAFB;line-height:1.2;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                                {html.escape(display_name)}
+                            </div>
+                            {role_badge_html}
                         </div>
-                        <div style="font-size:0.71rem;color:#9CA3AF;">
-                            Local RAG Workspace
+                        <div style="font-size:0.71rem;color:#9CA3AF;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+                            {html.escape(sub_label)}
                         </div>
                     </div>
                 </div>
@@ -197,3 +218,14 @@ def render_sidebar(documents: list[dict[str, Any]]) -> None:
             </div>
             """
         )
+
+        if current_user is not None:
+            if st.button(
+                "Sign out",
+                type="secondary",
+                icon=":material/logout:",
+                width="stretch",
+                key="sidebar_sign_out",
+            ):
+                logout_current_user()
+                st.rerun()

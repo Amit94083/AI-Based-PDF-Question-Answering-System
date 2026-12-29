@@ -7,10 +7,11 @@ filters explicitly by `user_id` — no unscoped lookup functions exist here.
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -57,6 +58,53 @@ def _normalize_email(email: str) -> str:
     if not local or "." not in domain or domain.startswith(".") or domain.endswith("."):
         raise ValueError("A valid email address is required.")
     return clean_email
+
+
+VALID_MESSAGE_ROLES = frozenset({"user", "assistant"})
+MAX_MESSAGE_CONTENT_LENGTH = 100_000
+MAX_MESSAGE_SOURCES_COUNT = 200
+MAX_MESSAGE_SOURCES_BYTES = 200_000
+
+
+def _validate_message_inputs(
+    role: str,
+    content: str,
+    sources_json: list[dict[str, Any]] | None,
+) -> tuple[str, str, list[dict[str, Any]]]:
+    """Validate message role, string content bounds, and JSON-serializable dict list."""
+    if not isinstance(role, str) or role not in VALID_MESSAGE_ROLES:
+        raise ValueError("Unsupported message role. Expected 'user' or 'assistant'.")
+    if not isinstance(content, str):
+        raise ValueError("Message content must be a string.")
+    if not content.strip():
+        raise ValueError("Message content cannot be empty.")
+    if len(content) > MAX_MESSAGE_CONTENT_LENGTH:
+        raise ValueError(
+            f"Message content exceeds maximum allowed length of {MAX_MESSAGE_CONTENT_LENGTH} characters."
+        )
+
+    if sources_json is None:
+        normalized_sources: list[dict[str, Any]] = []
+    else:
+        if not isinstance(sources_json, list):
+            raise ValueError("sources_json must be a list of dictionaries.")
+        if len(sources_json) > MAX_MESSAGE_SOURCES_COUNT:
+            raise ValueError(
+                f"sources_json exceeds maximum of {MAX_MESSAGE_SOURCES_COUNT} entries."
+            )
+        normalized_sources = []
+        for idx, entry in enumerate(sources_json):
+            if not isinstance(entry, dict):
+                raise ValueError(f"sources_json[{idx}] must be a dictionary.")
+            normalized_sources.append(dict(entry))
+        try:
+            serialized = json.dumps(normalized_sources, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("sources_json contains non-JSON-serializable values.") from exc
+        if len(serialized.encode("utf-8")) > MAX_MESSAGE_SOURCES_BYTES:
+            raise ValueError("sources_json serialized payload exceeds allowed size.")
+
+    return role, content, normalized_sources
 
 
 def _normalize_identity_pair(auth_provider: str, external_subject: str) -> tuple[str, str]:
@@ -123,13 +171,11 @@ def get_user_by_identity(
     auth_provider: str,
     external_subject: str,
 ) -> User | None:
-    """Retrieve a user strictly by `(auth_provider, external_subject)`."""
-    if not isinstance(auth_provider, str) or not isinstance(external_subject, str):
-        return None
-    clean_provider = auth_provider.strip().lower()
-    clean_subject = external_subject.strip()
-    if not clean_provider or not clean_subject:
-        return None
+    """
+    Retrieve a user strictly by validated `(auth_provider, external_subject)`.
+    Rejects malformed provider/subject values consistently via `_normalize_identity_pair()`.
+    """
+    clean_provider, clean_subject = _normalize_identity_pair(auth_provider, external_subject)
     stmt = select(User).where(
         User.auth_provider == clean_provider,
         User.external_subject == clean_subject,
@@ -366,7 +412,12 @@ def create_message_for_user(
     retrieval_mode: str | None = None,
     is_error: bool = False,
 ) -> Message:
-    """Append a message strictly inside a conversation owned by `user_id`."""
+    """Append a validated message strictly inside a conversation owned by `user_id`."""
+    clean_role, clean_content, normalized_sources = _validate_message_inputs(
+        role,
+        content,
+        sources_json,
+    )
     uid = _as_uuid(user_id)
     cid = _as_uuid(conversation_id)
     conv = get_conversation_for_user(session, cid, uid)
@@ -376,9 +427,9 @@ def create_message_for_user(
     msg = Message(
         conversation_id=cid,
         user_id=uid,
-        role=role,
-        content=content,
-        sources_json=list(sources_json or []),
+        role=clean_role,
+        content=clean_content,
+        sources_json=normalized_sources,
         provider=provider,
         retrieval_mode=retrieval_mode,
         is_error=bool(is_error),
@@ -481,3 +532,80 @@ def record_usage_for_user(
     session.add(rec)
     session.flush()
     return rec
+
+
+def delete_document_for_user(
+    session: Session,
+    document_id: uuid.UUID | str,
+    user_id: uuid.UUID | str,
+) -> bool:
+    """Delete a document strictly owned by `user_id`."""
+    stmt = delete(Document).where(
+        Document.id == _as_uuid(document_id),
+        Document.user_id == _as_uuid(user_id),
+    )
+    result = session.execute(stmt)
+    session.flush()
+    return int(result.rowcount or 0) > 0
+
+
+def update_conversation_title_for_user(
+    session: Session,
+    conversation_id: uuid.UUID | str,
+    user_id: uuid.UUID | str,
+    title: str,
+) -> bool:
+    """Update title on a conversation strictly owned by `user_id`."""
+    clean_title = (title or "New Chat").strip()[:160]
+    stmt = (
+        update(Conversation)
+        .where(
+            Conversation.id == _as_uuid(conversation_id),
+            Conversation.user_id == _as_uuid(user_id),
+        )
+        .values(title=clean_title, updated_at=utc_now())
+    )
+    result = session.execute(stmt)
+    session.flush()
+    return int(result.rowcount or 0) > 0
+
+
+def delete_conversation_for_user(
+    session: Session,
+    conversation_id: uuid.UUID | str,
+    user_id: uuid.UUID | str,
+) -> bool:
+    """Delete a conversation strictly owned by `user_id`."""
+    stmt = delete(Conversation).where(
+        Conversation.id == _as_uuid(conversation_id),
+        Conversation.user_id == _as_uuid(user_id),
+    )
+    result = session.execute(stmt)
+    session.flush()
+    return int(result.rowcount or 0) > 0
+
+
+def delete_conversations_for_document_for_user(
+    session: Session,
+    document_id: uuid.UUID | str,
+    user_id: uuid.UUID | str,
+) -> int:
+    """Delete all conversations for an owned document belonging to `user_id`."""
+    stmt = delete(Conversation).where(
+        Conversation.document_id == _as_uuid(document_id),
+        Conversation.user_id == _as_uuid(user_id),
+    )
+    result = session.execute(stmt)
+    session.flush()
+    return int(result.rowcount or 0)
+
+
+def clear_conversations_for_user(
+    session: Session,
+    user_id: uuid.UUID | str,
+) -> int:
+    """Delete all conversations strictly owned by `user_id`."""
+    stmt = delete(Conversation).where(Conversation.user_id == _as_uuid(user_id))
+    result = session.execute(stmt)
+    session.flush()
+    return int(result.rowcount or 0)

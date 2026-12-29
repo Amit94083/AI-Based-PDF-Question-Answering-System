@@ -59,12 +59,24 @@ class User(Base):
     __tablename__ = "users"
     __table_args__ = (
         UniqueConstraint("email", name="uq_users_email"),
+        UniqueConstraint(
+            "auth_provider",
+            "external_subject",
+            name="uq_users_provider_subject",
+        ),
         CheckConstraint("role IN ('user', 'admin')", name="valid_user_role"),
+        CheckConstraint(
+            "(auth_provider IS NULL AND external_subject IS NULL) "
+            "OR (auth_provider IS NOT NULL AND external_subject IS NOT NULL)",
+            name="valid_external_identity_pair",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     email: Mapped[str] = mapped_column(String(255), nullable=False)
-    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    password_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    auth_provider: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    external_subject: Mapped[str | None] = mapped_column(String(255), nullable=True)
     full_name: Mapped[str] = mapped_column(String(120), nullable=False)
     role: Mapped[str] = mapped_column(String(20), nullable=False, default="user", server_default="user")
     plan_tier: Mapped[str] = mapped_column(String(32), nullable=False, default="free", server_default="free")

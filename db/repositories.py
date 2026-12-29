@@ -10,10 +10,12 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from db.models import (
+    AuthSession,
     Conversation,
     Document,
     Message,
@@ -28,8 +30,49 @@ class OwnershipViolationError(PermissionError):
     """Raised when a caller attempts to attach or access a resource owned by another user."""
 
 
+class IdentityConflictError(PermissionError):
+    """Raised when an external OIDC identity collides with an existing different account."""
+
+
+class InactiveUserError(PermissionError):
+    """Raised when an authenticated identity resolves to a disabled user account."""
+
+
 def _as_uuid(value: uuid.UUID | str) -> uuid.UUID:
     return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
+
+
+def _normalize_email(email: str) -> str:
+    if not isinstance(email, str):
+        raise ValueError("A valid email address is required.")
+    clean_email = email.strip().lower()
+    if (
+        not clean_email
+        or len(clean_email) > 255
+        or any(ch.isspace() for ch in clean_email)
+        or "@" not in clean_email
+    ):
+        raise ValueError("A valid email address is required.")
+    local, domain = clean_email.split("@", 1)
+    if not local or "." not in domain or domain.startswith(".") or domain.endswith("."):
+        raise ValueError("A valid email address is required.")
+    return clean_email
+
+
+def _normalize_identity_pair(auth_provider: str, external_subject: str) -> tuple[str, str]:
+    if not isinstance(auth_provider, str) or not isinstance(external_subject, str):
+        raise ValueError("auth_provider and external_subject must be non-empty strings.")
+    clean_provider = auth_provider.strip().lower()
+    clean_subject = external_subject.strip()
+    if (
+        not clean_provider
+        or len(clean_provider) > 64
+        or any(ch.isspace() for ch in clean_provider)
+    ):
+        raise ValueError("Invalid auth_provider value.")
+    if not clean_subject or len(clean_subject) > 255:
+        raise ValueError("Invalid external_subject value.")
+    return clean_provider, clean_subject
 
 
 # ==========================================
@@ -73,6 +116,96 @@ def get_user_by_email(session: Session, email: str) -> User | None:
         return None
     stmt = select(User).where(User.email == clean_email)
     return session.execute(stmt).scalar_one_or_none()
+
+
+def get_user_by_identity(
+    session: Session,
+    auth_provider: str,
+    external_subject: str,
+) -> User | None:
+    """Retrieve a user strictly by `(auth_provider, external_subject)`."""
+    if not isinstance(auth_provider, str) or not isinstance(external_subject, str):
+        return None
+    clean_provider = auth_provider.strip().lower()
+    clean_subject = external_subject.strip()
+    if not clean_provider or not clean_subject:
+        return None
+    stmt = select(User).where(
+        User.auth_provider == clean_provider,
+        User.external_subject == clean_subject,
+    )
+    return session.execute(stmt).scalar_one_or_none()
+
+
+def get_or_provision_oidc_user(
+    session: Session,
+    auth_provider: str,
+    external_subject: str,
+    email: str,
+    full_name: str = "",
+    email_verified: bool = False,
+) -> User:
+    """
+    Resolve an OIDC identity `(auth_provider, external_subject)` to one internal `User` UUID.
+
+    - Never links an existing account solely because `email` matches.
+    - Always assigns server-controlled defaults (`role='user'`, `plan_tier='free'`).
+    - Handles concurrent provisioning races via savepoint + uniqueness constraints.
+    - Rejects inactive accounts (`is_active=False`) and malformed claims.
+    """
+    clean_provider, clean_subject = _normalize_identity_pair(auth_provider, external_subject)
+    clean_email = _normalize_email(email)
+    if not isinstance(email_verified, bool):
+        raise ValueError("email_verified must be a boolean.")
+    clean_name = (full_name.strip() if isinstance(full_name, str) else "")[:120]
+    if not clean_name:
+        clean_name = clean_email.split("@", 1)[0][:120]
+
+    existing = get_user_by_identity(session, clean_provider, clean_subject)
+    if existing is not None:
+        if not existing.is_active:
+            raise InactiveUserError("User account is inactive.")
+        return existing
+
+    try:
+        with session.begin_nested():
+            user = User(
+                email=clean_email,
+                password_hash=None,
+                auth_provider=clean_provider,
+                external_subject=clean_subject,
+                full_name=clean_name,
+                role="user",
+                plan_tier="free",
+                is_active=True,
+                email_verified=email_verified,
+            )
+            session.add(user)
+            session.flush()
+            return user
+    except IntegrityError as exc:
+        concurrent_user = get_user_by_identity(session, clean_provider, clean_subject)
+        if concurrent_user is not None:
+            if not concurrent_user.is_active:
+                raise InactiveUserError("User account is inactive.") from exc
+            return concurrent_user
+        raise IdentityConflictError(
+            "An account with this email already exists under a different identity."
+        ) from exc
+
+
+def revoke_user_sessions(session: Session, user_id: uuid.UUID | str) -> int:
+    """Revoke all active `AuthSession` rows belonging strictly to `user_id`."""
+    uid = _as_uuid(user_id)
+    now = utc_now()
+    stmt = (
+        update(AuthSession)
+        .where(AuthSession.user_id == uid, AuthSession.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    result = session.execute(stmt)
+    session.flush()
+    return int(result.rowcount or 0)
 
 
 # ==========================================

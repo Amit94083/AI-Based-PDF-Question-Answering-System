@@ -14,7 +14,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -32,6 +34,11 @@ from ai_provider import (
 from app_logging import get_logger
 
 logger = get_logger("document_summarizer")
+
+_COVERAGE_CACHE_LOCK = threading.Lock()
+_PDF_IDENTITY_CACHE: OrderedDict[tuple[str, int, int], tuple[str, int]] = OrderedDict()
+_DOC_PAGES_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
+_MAX_COVERAGE_CACHE_ENTRIES = 32
 
 
 SUMMARY_CACHE_FILENAME = "summary_cache.json"
@@ -84,6 +91,65 @@ def _resolve_pdf_path(
     return None
 
 
+def _get_pdf_identity_and_page_count(
+    candidate_pdf: Path | None,
+    metadata: dict[str, Any],
+) -> tuple[str, int | None]:
+    """
+    Compute `(pdf_identity, actual_total_pages)` cleanly with mtime_ns+size caching
+    so unchanged large PDFs are NOT re-opened and re-hashed on every Streamlit rerun.
+    """
+    if candidate_pdf and candidate_pdf.exists():
+        stat = candidate_pdf.stat()
+        resolved_pdf = str(candidate_pdf.resolve(strict=False))
+        cache_key = (resolved_pdf, int(stat.st_size), int(stat.st_mtime_ns))
+
+        with _COVERAGE_CACHE_LOCK:
+            hit = _PDF_IDENTITY_CACHE.get(cache_key)
+            if hit is not None:
+                _PDF_IDENTITY_CACHE.move_to_end(cache_key)
+                return hit
+
+        pdf_doc = fitz.open(str(candidate_pdf))
+        try:
+            page_count = len(pdf_doc)
+        finally:
+            pdf_doc.close()
+
+        identity = f"{stat.st_size}:{stat.st_mtime_ns}:{_sha256_file(candidate_pdf)[:16]}"
+        result = (identity, page_count)
+
+        with _COVERAGE_CACHE_LOCK:
+            for old_k in [k for k in _PDF_IDENTITY_CACHE if k[0] == resolved_pdf]:
+                _PDF_IDENTITY_CACHE.pop(old_k, None)
+            _PDF_IDENTITY_CACHE[cache_key] = result
+            while len(_PDF_IDENTITY_CACHE) > _MAX_COVERAGE_CACHE_ENTRIES:
+                _PDF_IDENTITY_CACHE.popitem(last=False)
+        return result
+
+    total = metadata.get("total_pages")
+    return "missing", (int(total) if total else None)
+
+
+def _stat_sig(path: Path) -> tuple[int, int]:
+    """Return (mtime_ns, size) if file exists, else (0, -1) for reliable cache keys."""
+    try:
+        st_res = path.stat()
+        return (int(st_res.st_mtime_ns), int(st_res.st_size))
+    except OSError:
+        return (0, -1)
+
+
+def _copy_doc_info(doc_info: dict[str, Any]) -> dict[str, Any]:
+    """Return a defensive copy of cached document page info so callers cannot mutate cache."""
+    copy_info = dict(doc_info)
+    copy_info["covered_pages"] = [dict(p) for p in doc_info["covered_pages"]]
+    copy_info["covered_page_numbers"] = list(doc_info["covered_page_numbers"])
+    copy_info["failed_pages"] = [dict(f) for f in doc_info["failed_pages"]]
+    copy_info["empty_pages"] = list(doc_info["empty_pages"])
+    return copy_info
+
+
 def _get_actual_pdf_page_count(
     storage_dir: Path,
     metadata: dict[str, Any],
@@ -91,15 +157,8 @@ def _get_actual_pdf_page_count(
 ) -> int | None:
     """Inspect the actual PDF file via PyMuPDF when available to verify true page count."""
     candidate = _resolve_pdf_path(metadata, pdf_path)
-    if candidate and candidate.exists():
-        doc = fitz.open(str(candidate))
-        try:
-            return len(doc)
-        finally:
-            doc.close()
-
-    total = metadata.get("total_pages")
-    return int(total) if total else None
+    _, count = _get_pdf_identity_and_page_count(candidate, metadata)
+    return count
 
 
 def _clean_page_body(raw_body: str) -> str:
@@ -144,24 +203,41 @@ def load_document_pages(
 
     Reuses `extracted_text.txt` inside `storage_dir` whenever present, validates
     coverage against the PDF's actual page count, and separates failed/empty pages
-    so no page gaps are silently hidden.
+    so no page gaps are silently hidden. Results are cached by file mtime+size.
     """
     storage_path = Path(storage_dir)
-    metadata = _load_metadata(storage_path)
-    actual_total_pages = _get_actual_pdf_page_count(storage_path, metadata, pdf_path)
-
+    resolved_storage = str(storage_path.resolve(strict=False))
+    metadata_path = storage_path / "metadata.json"
     extracted_path = storage_path / "extracted_text.txt"
+    report_path = storage_path / "extraction_report.txt"
+    cache_path = storage_path / SUMMARY_CACHE_FILENAME
+
+    metadata = _load_metadata(storage_path)
+    candidate_pdf = _resolve_pdf_path(metadata, pdf_path)
+    resolved_pdf = str(candidate_pdf.resolve(strict=False)) if candidate_pdf else ""
+
+    cov_cache_key = (
+        resolved_storage,
+        resolved_pdf,
+        _stat_sig(candidate_pdf) if candidate_pdf else (0, -1),
+        _stat_sig(extracted_path),
+        _stat_sig(report_path),
+        _stat_sig(metadata_path),
+        _stat_sig(cache_path),
+    )
+
+    with _COVERAGE_CACHE_LOCK:
+        cached = _DOC_PAGES_CACHE.get(cov_cache_key)
+        if cached is not None:
+            _DOC_PAGES_CACHE.move_to_end(cov_cache_key)
+            return _copy_doc_info(cached)
+
+    pdf_identity, actual_total_pages = _get_pdf_identity_and_page_count(candidate_pdf, metadata)
     report_failures = _parse_failed_pages_from_report(storage_path)
 
     page_texts: dict[int, str] = {}
     failed_pages: dict[int, str] = dict(report_failures)
     source_mode = "extracted_text.txt"
-
-    candidate_pdf = _resolve_pdf_path(metadata, pdf_path)
-    pdf_identity = "missing"
-    if candidate_pdf and candidate_pdf.exists():
-        stat = candidate_pdf.stat()
-        pdf_identity = f"{stat.st_size}:{stat.st_mtime_ns}:{_sha256_file(candidate_pdf)[:16]}"
 
     if extracted_path.exists():
         raw_text = extracted_path.read_text(encoding="utf-8")
@@ -242,7 +318,7 @@ def load_document_pages(
 
     total_words = sum(p["word_count"] for p in covered_pages)
 
-    return {
+    result = {
         "document_id": metadata.get("document_id", storage_path.name),
         "original_filename": metadata.get("original_filename", storage_path.name),
         "storage_dir": str(storage_path),
@@ -262,6 +338,15 @@ def load_document_pages(
             and not empty_pages
         ),
     }
+
+    with _COVERAGE_CACHE_LOCK:
+        for old_k in [k for k in _DOC_PAGES_CACHE if k[0] == resolved_storage]:
+            _DOC_PAGES_CACHE.pop(old_k, None)
+        _DOC_PAGES_CACHE[cov_cache_key] = _copy_doc_info(result)
+        while len(_DOC_PAGES_CACHE) > _MAX_COVERAGE_CACHE_ENTRIES:
+            _DOC_PAGES_CACHE.popitem(last=False)
+
+    return result
 
 
 def _split_oversized_page(

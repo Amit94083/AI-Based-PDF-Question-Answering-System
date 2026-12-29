@@ -830,6 +830,9 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
                         st.session_state.pending_question = SUGGESTION_PROMPTS.get(label, label)
                         st.rerun()
 
+        # Compute failed OCR page set once per rerun instead of inside each assistant bubble
+        failed_ocr_set = set(get_failed_ocr_pages(doc.get("storage_dir", "")).keys())
+
         # Conversation Messages
         for msg_idx, msg in enumerate(messages):
             role = msg.get("role", "assistant")
@@ -875,7 +878,6 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
                 with st.container(border=True):
                     st.markdown(content)
 
-                    failed_ocr_set = set(get_failed_ocr_pages(doc.get("storage_dir", "")).keys())
                     sources = normalize_source_references(
                         msg.get("sources"),
                         total_pages,

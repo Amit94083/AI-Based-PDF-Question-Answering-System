@@ -1,15 +1,36 @@
 
 import os
 import json
+import threading
+from collections import OrderedDict
 import faiss
 import numpy as np
 
 from pathlib import Path
+from typing import Any
 from app_logging import get_logger
 from text_processor import create_chunks
-from embedding_generator import model, generate_embeddings
+from embedding_generator import generate_embeddings, get_embedding_model
 
 logger = get_logger("vector_database")
+
+# Thread-safe bounded LRU cache for loaded FAISS indexes and chunk metadata,
+# keyed by (resolved_storage_dir, index_mtime_ns, index_size, chunks_mtime_ns, chunks_size).
+_VDB_CACHE_MAX_ENTRIES = 16
+_VDB_CACHE_LOCK = threading.Lock()
+_VDB_CACHE: OrderedDict[tuple[str, int, int, int, int], tuple[Any, tuple[dict, ...]]] = OrderedDict()
+
+
+def invalidate_vector_database_cache(storage_dir: str | Path | None = None) -> None:
+    """Evict cached FAISS index/chunks for `storage_dir` (or clear all entries when None)."""
+    with _VDB_CACHE_LOCK:
+        if storage_dir is None:
+            _VDB_CACHE.clear()
+            return
+        resolved = str(Path(storage_dir).resolve(strict=False))
+        stale_keys = [k for k in _VDB_CACHE if k[0] == resolved]
+        for k in stale_keys:
+            _VDB_CACHE.pop(k, None)
 
 
 # ==========================================
@@ -86,6 +107,9 @@ def save_vector_database(
             indent=4
         )
 
+    # Invalidate any stale cached index/chunks before callers search the rebuilt files
+    invalidate_vector_database_cache(storage_dir)
+
     logger.info(
         "Vector database saved (%s vectors, %s dims).",
         index.ntotal,
@@ -99,46 +123,68 @@ def save_vector_database(
 
 def load_vector_database(storage_dir=VECTOR_FOLDER):
     """
-    Load the FAISS index and corresponding chunks
-    from the specified document folder.
+    Load the FAISS index and corresponding chunks from the specified document folder.
+    Caches loaded artifacts keyed by resolved storage path and file metadata
+    (mtime_ns + size) and never returns stale entries for modified or deleted docs.
     """
+    storage_path = Path(storage_dir)
+    index_path = storage_path / "index.faiss"
+    chunks_path = storage_path / "chunks.json"
 
-    index_path = os.path.join(
-        storage_dir,
-        "index.faiss"
-    )
-
-    chunks_path = os.path.join(
-        storage_dir,
-        "chunks.json"
-    )
-
-    if not os.path.exists(index_path):
+    if not index_path.exists():
+        invalidate_vector_database_cache(storage_dir)
         raise FileNotFoundError(
             f"FAISS index not found: {index_path}"
         )
 
-    if not os.path.exists(chunks_path):
+    if not chunks_path.exists():
+        invalidate_vector_database_cache(storage_dir)
         raise FileNotFoundError(
             f"Chunks file not found: {chunks_path}"
         )
 
-    index = faiss.read_index(index_path)
+    idx_stat = index_path.stat()
+    chk_stat = chunks_path.stat()
+    resolved_dir = str(storage_path.resolve(strict=False))
+    cache_key = (
+        resolved_dir,
+        int(idx_stat.st_mtime_ns),
+        int(idx_stat.st_size),
+        int(chk_stat.st_mtime_ns),
+        int(chk_stat.st_size),
+    )
 
-    with open(
-        chunks_path,
-        "r",
-        encoding="utf-8"
-    ) as file:
+    with _VDB_CACHE_LOCK:
+        cached = _VDB_CACHE.get(cache_key)
+        if cached is not None:
+            _VDB_CACHE.move_to_end(cache_key)
+            cached_index, cached_chunks = cached
+            return cached_index, [dict(c) for c in cached_chunks]
 
+    index = faiss.read_index(str(index_path))
+
+    with open(chunks_path, "r", encoding="utf-8") as file:
         chunks = json.load(file)
 
     if index.ntotal != len(chunks):
+        invalidate_vector_database_cache(storage_dir)
         raise ValueError(
             "FAISS index and chunks file are inconsistent."
         )
 
-    return index, chunks
+    immutable_chunks = tuple(
+        {"page": c["page"], "text": c["text"]} for c in chunks
+    )
+
+    with _VDB_CACHE_LOCK:
+        # Remove older versions for this same storage_dir so rebuilt files don't linger
+        for old_k in [k for k in _VDB_CACHE if k[0] == resolved_dir]:
+            _VDB_CACHE.pop(old_k, None)
+        _VDB_CACHE[cache_key] = (index, immutable_chunks)
+        while len(_VDB_CACHE) > _VDB_CACHE_MAX_ENTRIES:
+            _VDB_CACHE.popitem(last=False)
+
+    return index, [dict(c) for c in immutable_chunks]
 
 
 # ==========================================
@@ -169,7 +215,8 @@ def search_similar_chunks(
         return []
 
     # Convert question into an embedding
-    query_embedding = model.encode(
+    emb_model = get_embedding_model()
+    query_embedding = emb_model.encode(
         [question],
         convert_to_numpy=True
     )
@@ -230,7 +277,8 @@ def search_diverse_focused_chunks(
         return []
 
     queries = [question.strip()] + clean_concepts
-    embeddings = model.encode(queries, convert_to_numpy=True)
+    emb_model = get_embedding_model()
+    embeddings = emb_model.encode(queries, convert_to_numpy=True)
     embeddings = np.asarray(embeddings, dtype=np.float32)
     faiss.normalize_L2(embeddings)
 
@@ -410,7 +458,8 @@ def search_document_wide_chunks(
     if index.ntotal == 0 or not chunks:
         return []
 
-    query_embeddings = model.encode(query_list, convert_to_numpy=True)
+    emb_model = get_embedding_model()
+    query_embeddings = emb_model.encode(query_list, convert_to_numpy=True)
     query_embeddings = np.asarray(query_embeddings, dtype=np.float32)
     faiss.normalize_L2(query_embeddings)
 

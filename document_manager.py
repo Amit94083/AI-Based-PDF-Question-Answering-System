@@ -21,7 +21,7 @@ import pymupdf as fitz
 
 from app_logging import get_logger, sanitize_error_message
 from full_pdf_ocr import process_pdf
-from vector_database import build_vector_database
+from vector_database import build_vector_database, invalidate_vector_database_cache
 
 logger = get_logger("document_manager")
 
@@ -439,6 +439,7 @@ def process_document(
                 DOCUMENT_DATA_FOLDER,
                 require_prefix=document_id,
             )
+            invalidate_vector_database_cache(safe_dir)
             if safe_dir.exists():
                 shutil.rmtree(safe_dir)
         except Exception:
@@ -544,6 +545,7 @@ def delete_document(document_id: str) -> bool:
         if safe_pdf_path.exists():
             safe_pdf_path.unlink()
 
+    invalidate_vector_database_cache(storage_dir)
     if storage_dir.exists():
         shutil.rmtree(storage_dir)
 

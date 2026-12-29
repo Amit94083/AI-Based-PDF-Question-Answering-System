@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -93,9 +94,49 @@ def log_and_format_error(
 # DOCUMENT & QA BACKEND WRAPPERS
 # ==========================================
 
-def fetch_all_documents() -> list[dict[str, Any]]:
-    """Return all processed documents from document_manager."""
+def _document_folder_signature(data_folder: Path) -> tuple[tuple[str, int, int], ...]:
+    """Build lightweight directory+metadata stat signature without parsing JSON files."""
+    if not data_folder.exists():
+        return ()
+    entries: list[tuple[str, int, int]] = []
+    try:
+        with os.scandir(data_folder) as it:
+            for entry in it:
+                if not entry.is_dir() or entry.is_symlink():
+                    continue
+                meta_path = Path(entry.path) / "metadata.json"
+                if meta_path.exists():
+                    st_res = meta_path.stat()
+                    entries.append((entry.name, int(st_res.st_mtime_ns), int(st_res.st_size)))
+                else:
+                    entries.append((entry.name, 0, -1))
+    except OSError:
+        return ()
+    entries.sort()
+    return tuple(entries)
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _fetch_all_documents_cached(
+    data_folder_str: str,
+    folder_sig: tuple[tuple[str, int, int], ...],
+) -> list[dict[str, Any]]:
+    """Cache processed document list across reruns until folder metadata changes."""
+    del data_folder_str, folder_sig
     return document_manager.get_all_documents()
+
+
+def invalidate_documents_cache() -> None:
+    """Explicitly clear cached document listing after upload or deletion."""
+    _fetch_all_documents_cached.clear()
+
+
+def fetch_all_documents() -> list[dict[str, Any]]:
+    """Return all processed documents using lightweight metadata-stat caching."""
+    data_folder = Path(document_manager.DOCUMENT_DATA_FOLDER)
+    sig = _document_folder_signature(data_folder)
+    docs = _fetch_all_documents_cached(str(data_folder.resolve(strict=False)), sig)
+    return [dict(doc) for doc in docs]
 
 
 def fetch_document(document_id: str | None) -> dict[str, Any] | None:
@@ -110,15 +151,19 @@ def ingest_pdf(
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Process an uploaded PDF using the existing backend pipeline."""
-    return document_manager.process_document(
+    result = document_manager.process_document(
         uploaded_file,
         progress_callback=progress_callback,
     )
+    invalidate_documents_cache()
+    return result
 
 
 def remove_document(document_id: str) -> bool:
     """Delete a processed document and its FAISS index."""
-    return document_manager.delete_document(document_id)
+    ok = document_manager.delete_document(document_id)
+    invalidate_documents_cache()
+    return ok
 
 
 def ask_document_question(
@@ -147,10 +192,11 @@ def get_max_upload_size_mb() -> int:
 def get_backend_config() -> dict[str, Any]:
     """Inspect real backend configuration constants without duplicating them."""
     chunk_defaults = text_processor.create_chunks.__defaults__ or (180, 40)
+    emb_model = embedding_generator.get_embedding_model()
     dim_fn = getattr(
-        embedding_generator.model,
+        emb_model,
         "get_embedding_dimension",
-        embedding_generator.model.get_sentence_embedding_dimension,
+        emb_model.get_sentence_embedding_dimension,
     )
     return {
         "gemini_model": ai_provider.GEMINI_MODEL,
@@ -380,20 +426,45 @@ def render_pdf_page(pdf_path: str, page_number: int, zoom: float = 1.0) -> bytes
     )
 
 
-def get_extracted_page_text(storage_dir: str, page_number: int) -> str | None:
-    """Fetch the extracted OCR text for a given page number (excluding failed blocks)."""
+@st.cache_data(show_spinner=False, max_entries=24)
+def _parse_extracted_pages_cached(
+    storage_dir: str,
+    text_mtime_ns: int,
+    text_size: int,
+) -> dict[int, str]:
+    """Parse `extracted_text.txt` once per file version into a page->text mapping."""
+    del text_mtime_ns, text_size
     text_path = Path(storage_dir) / "extracted_text.txt"
     if not text_path.exists():
-        return None
+        return {}
     try:
         full_text = text_path.read_text(encoding="utf-8")
         pages = text_processor.extract_pages(full_text)
-        for item in pages:
-            if item.get("page") == page_number:
-                return item.get("text", "")
+        return {
+            int(item["page"]): str(item.get("text", ""))
+            for item in pages
+            if item.get("page") is not None
+        }
+    except OSError:
+        return {}
+
+
+def get_extracted_page_text(storage_dir: str, page_number: int) -> str | None:
+    """Fetch the extracted OCR text for a given page number (excluding failed blocks)."""
+    base = Path(storage_dir)
+    text_path = base / "extracted_text.txt"
+    if not text_path.exists():
+        return None
+    try:
+        st_res = text_path.stat()
     except OSError:
         return None
-    return None
+    page_map = _parse_extracted_pages_cached(
+        str(base.resolve(strict=False)),
+        int(st_res.st_mtime_ns),
+        int(st_res.st_size),
+    )
+    return page_map.get(page_number)
 
 
 @st.cache_data(show_spinner=False, max_entries=32)
@@ -441,6 +512,66 @@ def get_failed_ocr_pages(storage_dir: str) -> dict[int, str]:
     return dict(_get_failed_ocr_pages_cached(str(base), text_mtime, report_mtime))
 
 
+@st.cache_data(show_spinner=False, max_entries=128)
+def _lookup_page_excerpts_cached(
+    resolved_storage_dir: str,
+    chunks_mtime_ns: int,
+    chunks_size: int,
+    index_mtime_ns: int,
+    index_size: int,
+    page_tuple: tuple[int, ...],
+    clean_query: str,
+) -> dict[int, str]:
+    """
+    Cache query-ranked and fallback excerpt lookups per document+index version+query
+    so historical conversation reruns never repeat embedding/FAISS inference.
+    """
+    del chunks_mtime_ns, chunks_size, index_mtime_ns, index_size
+    base = Path(resolved_storage_dir)
+    chunks_path = base / "chunks.json"
+    if not chunks_path.exists():
+        return {}
+    try:
+        with open(chunks_path, "r", encoding="utf-8") as file:
+            chunks = json.load(file)
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    def _preview(text: str) -> str:
+        clean = text.strip()
+        return clean[:320] + ("..." if len(clean) > 320 else "")
+
+    excerpts: dict[int, str] = {}
+    remaining = set(page_tuple)
+
+    if clean_query and chunks and (base / "index.faiss").exists():
+        try:
+            ranked_hits = vector_database.search_similar_chunks(
+                clean_query,
+                top_k=len(chunks),
+                storage_dir=str(base),
+            )
+            for hit in ranked_hits:
+                p = hit.get("page")
+                if p in remaining and p not in excerpts:
+                    txt = str(hit.get("text") or "").strip()
+                    if txt:
+                        excerpts[p] = _preview(txt)
+            remaining -= set(excerpts.keys())
+        except Exception as exc:
+            logger.debug("Query-ranked excerpt lookup skipped (%s): %s", base.name, exc)
+
+    if remaining:
+        for chunk in chunks:
+            page = chunk.get("page")
+            if page in remaining and page not in excerpts:
+                txt = str(chunk.get("text") or "").strip()
+                if txt:
+                    excerpts[page] = _preview(txt)
+
+    return excerpts
+
+
 def get_page_chunk_excerpts(
     storage_dir: str,
     page_numbers: list[int],
@@ -450,7 +581,7 @@ def get_page_chunk_excerpts(
     """
     Return grounded context excerpts per page, preferring:
     1. Exact winning-chunk excerpt stored on `sources` (when available),
-    2. Highest-scoring FAISS match on each page for `query` (when query & index exist),
+    2. Cached highest-scoring FAISS match on each page for `query` (when query & index exist),
     3. Sensible fallback to the first stored chunk on that page in chunks.json.
     """
     if not page_numbers:
@@ -463,7 +594,7 @@ def get_page_chunk_excerpts(
         clean = text.strip()
         return clean[:320] + ("..." if len(clean) > 320 else "")
 
-    # 1. Reuse stored excerpt from exact winning FAISS hit if provided
+    # 1. Reuse stored excerpt from exact winning FAISS hit if provided (O(1), 0 FAISS/model work)
     if sources:
         for src in sources:
             if not isinstance(src, dict):
@@ -473,46 +604,41 @@ def get_page_chunk_excerpts(
             if p in wanted and p not in excerpts and ex:
                 excerpts[p] = _preview(ex)
 
-    remaining = wanted - set(excerpts.keys())
-    if not remaining:
+    remaining_ordered = [p for p in page_numbers if p not in excerpts]
+    if not remaining_ordered:
         return excerpts
 
-    chunks_path = Path(storage_dir) / "chunks.json"
+    base = Path(storage_dir)
+    chunks_path = base / "chunks.json"
     if not chunks_path.exists():
         return excerpts
+
     try:
-        with open(chunks_path, "r", encoding="utf-8") as file:
-            chunks = json.load(file)
-    except (OSError, json.JSONDecodeError):
+        chk_st = chunks_path.stat()
+        chk_sig = (int(chk_st.st_mtime_ns), int(chk_st.st_size))
+    except OSError:
         return excerpts
 
-    # 2. If query is available, pick highest-scoring FAISS chunk on each remaining page
-    clean_query = (query or "").strip()
-    if clean_query and chunks:
-        try:
-            ranked_hits = vector_database.search_similar_chunks(
-                clean_query,
-                top_k=len(chunks),
-                storage_dir=storage_dir,
-            )
-            for hit in ranked_hits:
-                p = hit.get("page")
-                if p in remaining and p not in excerpts:
-                    txt = str(hit.get("text") or "").strip()
-                    if txt:
-                        excerpts[p] = _preview(txt)
-            remaining = wanted - set(excerpts.keys())
-        except Exception as exc:
-            logger.debug("Query-ranked excerpt lookup skipped (%s): %s", storage_dir, exc)
+    index_path = base / "index.faiss"
+    try:
+        idx_st = index_path.stat()
+        idx_sig = (int(idx_st.st_mtime_ns), int(idx_st.st_size))
+    except OSError:
+        idx_sig = (0, -1)
 
-    # 3. Fallback: first chunk in chunks.json per remaining page (no fabricated scores)
-    if remaining:
-        for chunk in chunks:
-            page = chunk.get("page")
-            if page in remaining and page not in excerpts:
-                txt = str(chunk.get("text") or "").strip()
-                if txt:
-                    excerpts[page] = _preview(txt)
+    resolved_dir = str(base.resolve(strict=False))
+    cached_lookup = _lookup_page_excerpts_cached(
+        resolved_dir,
+        chk_sig[0],
+        chk_sig[1],
+        idx_sig[0],
+        idx_sig[1],
+        tuple(dict.fromkeys(remaining_ordered)),
+        (query or "").strip(),
+    )
+    for p, txt in cached_lookup.items():
+        if p in wanted and p not in excerpts:
+            excerpts[p] = txt
 
     return excerpts
 

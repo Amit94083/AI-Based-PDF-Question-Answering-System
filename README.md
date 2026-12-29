@@ -147,7 +147,8 @@ document_data/
 ```text
 pdf-ai-assistant/
 ├── .streamlit/
-│   └── config.toml                # Light SaaS theme, minimal toolbar, client config
+│   ├── config.toml                # Light SaaS theme, minimal toolbar, client config
+│   └── secrets.toml.example       # Safe Auth0 / OIDC secrets template
 ├── extracted_results/             # Sample/CLI OCR output folder
 ├── sample_pdfs/                   # Sample PDF directory (PDF binaries gitignored)
 ├── ui/
@@ -296,6 +297,43 @@ alembic upgrade head
 # Create a new migration after model changes (development)
 alembic revision --autogenerate -m "describe_change"
 ```
+
+---
+
+## Auth0 OIDC Configuration (Stage 5B Preparation)
+
+Streamlit (`1.69.0`) supports native OpenID Connect (`st.login()`, `st.user`, `st.logout()`) powered by `Authlib`.
+
+### 1. Local Auth0 Setup
+
+1. Create `.streamlit/secrets.toml` from the checked-in template (never commit `.streamlit/secrets.toml` — it is excluded in `.gitignore`):
+
+   ```powershell
+   Copy-Item .streamlit/secrets.toml.example .streamlit/secrets.toml
+   ```
+
+2. Generate a strong random `cookie_secret` (for example using Python):
+
+   ```powershell
+   python -c "import secrets; print(secrets.token_urlsafe(32))"
+   ```
+
+3. Populate `.streamlit/secrets.toml` with your Auth0 **PDF AI Assistant** application credentials:
+
+   - `redirect_uri`: `"http://localhost:8501/oauth2callback"`
+   - `cookie_secret`: the generated random secret
+   - `client_id`: your Auth0 Application Client ID
+   - `client_secret`: your Auth0 Application Client Secret
+   - `server_metadata_url`: `"https://<YOUR_AUTH0_DOMAIN>/.well-known/openid-configuration"`
+
+4. Ensure your Auth0 application settings include:
+   - **Allowed Callback URLs**: `http://localhost:8501/oauth2callback`
+   - **Allowed Logout URLs**: `http://localhost:8501`
+   - **Allowed Web Origins**: `http://localhost:8501`
+
+### 2. Local Mode Compatibility
+
+- Keeping `APP_STORAGE_MODE=local` in `.env` preserves full single-user local RAG behavior without requiring Auth0 login guards during Stage 5B setup.
 
 ---
 

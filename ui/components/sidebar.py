@@ -11,7 +11,8 @@ from typing import Any
 import streamlit as st
 
 from auth.service import logout_current_user
-from ui.services import get_system_health
+from db.config import is_postgres_mode
+from ui.services import get_queue_overview_for_user, get_system_health
 from ui.state import (
     APP_VERSION,
     create_conversation,
@@ -71,14 +72,23 @@ def render_sidebar(
 
         st.markdown('<div class="sidebar-section-label">Navigation</div>', unsafe_allow_html=True)
 
+        pg_mode = is_postgres_mode()
+        queue_overview = get_queue_overview_for_user() if pg_mode else None
+
         nav_items = [
             ("Dashboard", ":material/dashboard:", "Dashboard"),
             ("Workspace", ":material/article:", "Workspace"),
             ("My Documents", ":material/folder_open:", "My Documents"),
-            ("Chat History", ":material/history:", "Chat History"),
-            ("Settings", ":material/settings:", "Settings"),
-            ("About Project", ":material/info:", "About Project"),
         ]
+        if pg_mode:
+            nav_items.append(("Background Jobs", ":material/work_history:", "Background Jobs"))
+        nav_items.extend(
+            [
+                ("Chat History", ":material/history:", "Chat History"),
+                ("Settings", ":material/settings:", "Settings"),
+                ("About Project", ":material/info:", "About Project"),
+            ]
+        )
 
         current_page = st.session_state.get("current_page", "Dashboard")
 
@@ -111,6 +121,17 @@ def render_sidebar(
                     st.session_state.selected_document_id = documents[0]["document_id"]
                 st.session_state.current_page = page_key
                 st.rerun()
+
+        if pg_mode and queue_overview and queue_overview.get("has_active"):
+            active_total = int(queue_overview.get("active_total", 0))
+            st.html(
+                f'<div style="margin:0.35rem 0.25rem 0.1rem 0.25rem;padding:0.42rem 0.65rem;border-radius:9px;'
+                f'background:rgba(99,102,241,0.16);border:1px solid rgba(99,102,241,0.35);'
+                f'font-size:0.74rem;color:#E0E7FF;display:flex;align-items:center;justify-content:space-between;">'
+                f'<span>Background Queue</span>'
+                f'<span style="font-weight:700;color:#C7D2FE;">{active_total} active</span>'
+                f'</div>'
+            )
 
         st.divider()
 

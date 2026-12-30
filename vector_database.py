@@ -1,24 +1,35 @@
 
 import os
 import json
+import re
 import threading
+import uuid
 from collections import OrderedDict
+from datetime import datetime, timezone
 import faiss
 import numpy as np
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from app_logging import get_logger
 from text_processor import create_chunks
 from embedding_generator import generate_embeddings, get_embedding_model
 
 logger = get_logger("vector_database")
 
+INDEX_MANIFEST_FILENAME = "index_manifest.json"
+INDEX_MANIFEST_VERSION = 1
+_GENERATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
 # Thread-safe bounded LRU cache for loaded FAISS indexes and chunk metadata,
-# keyed by (resolved_storage_dir, index_mtime_ns, index_size, chunks_mtime_ns, chunks_size).
+# keyed by (resolved_storage_dir, generation_id, manifest_mtime_ns, manifest_size,
+# index_mtime_ns, index_size, chunks_mtime_ns, chunks_size).
 _VDB_CACHE_MAX_ENTRIES = 16
 _VDB_CACHE_LOCK = threading.Lock()
-_VDB_CACHE: OrderedDict[tuple[str, int, int, int, int], tuple[Any, tuple[dict, ...]]] = OrderedDict()
+_VDB_CACHE: OrderedDict[
+    tuple[str, str, int, int, int, int, int, int],
+    tuple[Any, tuple[dict, ...]],
+] = OrderedDict()
 
 
 def invalidate_vector_database_cache(storage_dir: str | Path | None = None) -> None:
@@ -27,91 +38,396 @@ def invalidate_vector_database_cache(storage_dir: str | Path | None = None) -> N
         if storage_dir is None:
             _VDB_CACHE.clear()
             return
-        resolved = str(Path(storage_dir).resolve(strict=False))
+        resolved = str(Path(os.path.abspath(str(storage_dir))).resolve(strict=False))
         stale_keys = [k for k in _VDB_CACHE if k[0] == resolved]
         for k in stale_keys:
             _VDB_CACHE.pop(k, None)
 
 
 # ==========================================
-# 1. DEFAULT DATABASE LOCATION
+# 1. DEFAULT DATABASE LOCATION & VALIDATION
 # ==========================================
 
 VECTOR_FOLDER = "vector_store"
 
 
+def _new_generation_id() -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    return f"{stamp}_{uuid.uuid4().hex[:12]}"
+
+
+def _validate_storage_dir(storage_dir: str | Path, *, create_dir: bool) -> Path:
+    import document_manager
+
+    if storage_dir is None or not str(storage_dir).strip() or "\x00" in str(storage_dir):
+        raise ValueError("Invalid vector storage directory.")
+
+    storage_abs = Path(os.path.abspath(str(storage_dir)))
+    if document_manager._has_symlink_component(storage_abs, storage_abs):
+        raise document_manager.PDFValidationError(
+            "Vector storage directory cannot contain symbolic links or junctions."
+        )
+
+    if create_dir:
+        storage_abs.mkdir(parents=True, exist_ok=True)
+    elif not storage_abs.exists():
+        raise FileNotFoundError(f"Vector storage directory not found: {storage_abs}")
+
+    if not storage_abs.is_dir() or document_manager._has_symlink_component(storage_abs, storage_abs):
+        raise document_manager.PDFValidationError(
+            "Vector storage path is not a valid link-free directory."
+        )
+    return storage_abs
+
+
+def _validate_chunks(chunks: Any) -> list[dict[str, Any]]:
+    """Validate chunk sequence and ensure each record has valid `page` and `text` fields."""
+    if not isinstance(chunks, (list, tuple)) or len(chunks) == 0:
+        raise ValueError("No text chunks provided.")
+
+    validated: list[dict[str, Any]] = []
+    for idx, chunk in enumerate(chunks):
+        if not isinstance(chunk, dict):
+            raise ValueError(f"Chunk at index {idx} must be a dictionary.")
+        if "page" not in chunk or "text" not in chunk:
+            raise ValueError(f"Chunk at index {idx} must include 'page' and 'text' fields.")
+
+        page = chunk["page"]
+        if isinstance(page, bool) or not isinstance(page, int) or page < 0:
+            raise ValueError(f"Chunk at index {idx} has an invalid 'page' value.")
+
+        text = chunk["text"]
+        if not isinstance(text, str) or not text:
+            raise ValueError(f"Chunk at index {idx} must have a non-empty string 'text' field.")
+
+        validated.append(dict(chunk))
+
+    return validated
+
+
+def _validate_and_normalize_embeddings(embeddings: Any, expected_count: int) -> np.ndarray:
+    """Validate 2D finite float32 embeddings matching `expected_count` and L2-normalize."""
+    if embeddings is None:
+        raise ValueError("Embeddings cannot be None.")
+
+    try:
+        raw_arr = np.asarray(embeddings)
+    except Exception as exc:
+        raise ValueError("Embeddings could not be converted to a numeric array.") from exc
+
+    if raw_arr.ndim != 2:
+        raise ValueError("Embeddings must be a 2D array.")
+
+    if raw_arr.dtype.kind not in ("f", "i", "u"):
+        raise ValueError("Embeddings must contain numeric values.")
+
+    if raw_arr.shape[0] != expected_count:
+        raise ValueError("Number of chunks and embeddings must match.")
+
+    if raw_arr.shape[1] <= 0:
+        raise ValueError("Embedding vector dimension must be greater than zero.")
+
+    arr_f32 = np.ascontiguousarray(raw_arr, dtype=np.float32).copy()
+    if arr_f32.ndim != 2 or arr_f32.dtype != np.float32:
+        raise ValueError("Embeddings must be convertible to a 2D float32 array.")
+
+    if not np.isfinite(arr_f32).all():
+        raise ValueError("Embeddings must contain only finite values (no NaN or Inf).")
+
+    # Normalize vectors for cosine similarity
+    faiss.normalize_L2(arr_f32)
+    if not np.isfinite(arr_f32).all():
+        raise ValueError("Normalized embeddings contain non-finite values.")
+
+    return arr_f32
+
+
+def _validate_single_filename(raw_name: Any, expected_name: str, field_name: str) -> str:
+    if not isinstance(raw_name, str) or not raw_name or raw_name != raw_name.strip():
+        raise ValueError(f"Manifest field '{field_name}' must be a valid filename.")
+    if "\x00" in raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
+        raise ValueError(f"Unsafe path characters detected in manifest field '{field_name}'.")
+    if raw_name != expected_name:
+        raise ValueError(
+            f"Manifest field '{field_name}' does not match expected generation filename."
+        )
+    return raw_name
+
+
+def _validate_manifest_payload(
+    manifest: Any,
+    storage_abs: Path,
+) -> tuple[dict[str, Any], Path, Path]:
+    """Strictly validate manifest schema, types, counts, dimensions, and generation paths."""
+    import document_manager
+
+    if not isinstance(manifest, dict):
+        raise ValueError("Index manifest JSON root must be an object.")
+
+    schema_version = manifest.get("schema_version")
+    if isinstance(schema_version, bool) or schema_version != INDEX_MANIFEST_VERSION:
+        raise ValueError("Unsupported or invalid index manifest schema_version.")
+
+    gen_id = manifest.get("generation_id")
+    if not isinstance(gen_id, str) or not _GENERATION_ID_RE.fullmatch(gen_id):
+        raise ValueError("Invalid generation_id in index manifest.")
+
+    expected_faiss = f"index.{gen_id}.faiss"
+    expected_chunks = f"chunks.{gen_id}.json"
+
+    faiss_file = _validate_single_filename(manifest.get("faiss_file"), expected_faiss, "faiss_file")
+    chunks_file = _validate_single_filename(manifest.get("chunks_file"), expected_chunks, "chunks_file")
+
+    vector_count = manifest.get("vector_count")
+    if isinstance(vector_count, bool) or not isinstance(vector_count, int) or vector_count <= 0:
+        raise ValueError("Manifest vector_count must be a positive integer.")
+
+    chunk_count = manifest.get("chunk_count")
+    if isinstance(chunk_count, bool) or not isinstance(chunk_count, int) or chunk_count != vector_count:
+        raise ValueError("Manifest chunk_count must match vector_count.")
+
+    vector_dim = manifest.get("vector_dim")
+    if isinstance(vector_dim, bool) or not isinstance(vector_dim, int) or vector_dim <= 0:
+        raise ValueError("Manifest vector_dim must be a positive integer.")
+
+    created_at = manifest.get("created_at")
+    if not isinstance(created_at, str) or not created_at.strip():
+        raise ValueError("Manifest created_at must be a non-empty timestamp string.")
+
+    index_path = document_manager.resolve_managed_path(
+        storage_abs / faiss_file,
+        storage_abs,
+        require_prefix=faiss_file,
+    )
+    chunks_path = document_manager.resolve_managed_path(
+        storage_abs / chunks_file,
+        storage_abs,
+        require_prefix=chunks_file,
+    )
+    if index_path.name != faiss_file or chunks_path.name != chunks_file:
+        raise ValueError("Resolved generation filenames do not match manifest.")
+
+    return dict(manifest), index_path, chunks_path
+
+
+def _write_faiss_index_atomically(
+    index: Any,
+    dest_path: Path,
+    storage_abs: Path,
+    *,
+    require_prefix: str,
+) -> Path:
+    """Write a FAISS index via temporary file + containment revalidation + `os.replace`."""
+    import document_manager
+
+    safe_dest = document_manager.resolve_managed_path(
+        dest_path,
+        storage_abs,
+        require_prefix=require_prefix,
+    )
+    if document_manager._is_link_or_junction(safe_dest) or (safe_dest.exists() and safe_dest.is_dir()):
+        raise document_manager.PDFValidationError(
+            "Destination FAISS path cannot be a directory, symbolic link, or junction."
+        )
+
+    tmp_path = document_manager.resolve_managed_path(
+        storage_abs / f".{safe_dest.name}.{uuid.uuid4().hex[:8]}.tmp",
+        storage_abs,
+    )
+    try:
+        faiss.write_index(index, str(tmp_path))
+
+        # Revalidate immediately before atomic replacement
+        safe_dest = document_manager.resolve_managed_path(
+            safe_dest,
+            storage_abs,
+            require_prefix=require_prefix,
+        )
+        if document_manager._is_link_or_junction(tmp_path):
+            raise document_manager.PDFValidationError(
+                "Temporary FAISS file cannot be a symbolic link or junction."
+            )
+        os.replace(tmp_path, safe_dest)
+        document_manager._fsync_directory(storage_abs)
+        return safe_dest
+    except Exception:
+        if tmp_path.exists() or document_manager._is_link_or_junction(tmp_path):
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _reopen_and_validate_generation(
+    index_path: Path,
+    chunks_path: Path,
+    *,
+    expected_count: int,
+    expected_dim: int,
+) -> tuple[Any, list[dict[str, Any]]]:
+    """Reopen FAISS index and chunk JSON from disk and validate full consistency."""
+    try:
+        reopened_index = faiss.read_index(str(index_path))
+    except Exception as exc:
+        raise ValueError(f"Generated FAISS index could not be read: {index_path.name}") from exc
+
+    if int(reopened_index.ntotal) != expected_count:
+        raise ValueError("FAISS index vector count does not match expected chunk count.")
+
+    if int(reopened_index.d) <= 0 or int(reopened_index.d) != expected_dim:
+        raise ValueError("FAISS index vector dimension does not match expected dimension.")
+
+    try:
+        raw_chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Generated chunks file is unreadable or invalid JSON: {chunks_path.name}") from exc
+
+    validated_chunks = _validate_chunks(raw_chunks)
+    if len(validated_chunks) != expected_count:
+        raise ValueError("FAISS index and chunks file are inconsistent.")
+
+    return reopened_index, validated_chunks
+
+
 # ==========================================
-# 2. SAVE VECTOR DATABASE
+# 2. SAVE VECTOR DATABASE (GENERATION-BASED)
 # ==========================================
 
 def save_vector_database(
     chunks,
     embeddings,
-    storage_dir=VECTOR_FOLDER
+    storage_dir=VECTOR_FOLDER,
+    *,
+    lease_check: Callable[[], None] | None = None,
+    create_dir: bool = True,
 ):
     """
-    Save FAISS index and corresponding text chunks
-    inside the specified document folder.
+    Build and atomically publish an immutable generation-based FAISS index and
+    chunks JSON, leaving any existing published generation untouched until the
+    new `index_manifest.json` is atomically published.
     """
+    import document_manager
 
-    if not chunks:
-        raise ValueError("No text chunks provided.")
-
-    if len(chunks) != len(embeddings):
-        raise ValueError(
-            "Number of chunks and embeddings must match."
-        )
-
-    os.makedirs(storage_dir, exist_ok=True)
-
-    index_path = os.path.join(
-        storage_dir,
-        "index.faiss"
-    )
-
-    chunks_path = os.path.join(
-        storage_dir,
-        "chunks.json"
-    )
-
-    embeddings = np.asarray(
+    validated_chunks = _validate_chunks(chunks)
+    norm_embeddings = _validate_and_normalize_embeddings(
         embeddings,
-        dtype=np.float32
-    ).copy()
+        expected_count=len(validated_chunks),
+    )
 
-    # Normalize vectors for cosine similarity
-    faiss.normalize_L2(embeddings)
+    expected_count = len(validated_chunks)
+    dimension = int(norm_embeddings.shape[1])
 
-    dimension = embeddings.shape[1]
+    storage_abs = _validate_storage_dir(storage_dir, create_dir=create_dir)
 
-    # Create FAISS index
+    # 1. Build FAISS index in memory and verify counts/dimensions
     index = faiss.IndexFlatIP(dimension)
+    index.add(norm_embeddings)
+    if int(index.ntotal) != expected_count:
+        raise ValueError("FAISS index ntotal does not match chunk count.")
+    if int(index.d) != dimension:
+        raise ValueError("FAISS index dimension does not match embedding dimension.")
 
-    # Add embeddings
-    index.add(embeddings)
+    # Generate immutable filenames for this new generation
+    generation_id = _new_generation_id()
+    faiss_filename = f"index.{generation_id}.faiss"
+    chunks_filename = f"chunks.{generation_id}.json"
 
-    # Save FAISS index
-    faiss.write_index(index, index_path)
+    faiss_path = document_manager.resolve_managed_path(
+        storage_abs / faiss_filename,
+        storage_abs,
+        require_prefix=faiss_filename,
+    )
+    chunks_path = document_manager.resolve_managed_path(
+        storage_abs / chunks_filename,
+        storage_abs,
+        require_prefix=chunks_filename,
+    )
+    manifest_path = document_manager.resolve_managed_path(
+        storage_abs / INDEX_MANIFEST_FILENAME,
+        storage_abs,
+        require_prefix=INDEX_MANIFEST_FILENAME,
+    )
 
-    # Save text chunks and page metadata
-    with open(
-        chunks_path,
-        "w",
-        encoding="utf-8"
-    ) as file:
+    chunks_payload = json.dumps(validated_chunks, ensure_ascii=False, indent=4)
+    manifest_payload = json.dumps(
+        {
+            "schema_version": INDEX_MANIFEST_VERSION,
+            "generation_id": generation_id,
+            "faiss_file": faiss_filename,
+            "chunks_file": chunks_filename,
+            "vector_count": int(index.ntotal),
+            "vector_dim": dimension,
+            "chunk_count": expected_count,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
-        json.dump(
-            chunks,
-            file,
-            ensure_ascii=False,
-            indent=4
+    manifest_published = False
+    try:
+        # 2. Write generation-specific FAISS file
+        _write_faiss_index_atomically(
+            index,
+            faiss_path,
+            storage_abs,
+            require_prefix=faiss_filename,
         )
 
-    # Invalidate any stale cached index/chunks before callers search the rebuilt files
-    invalidate_vector_database_cache(storage_dir)
+        # 3. Write generation-specific chunks JSON atomically
+        document_manager.atomic_write_text(
+            chunks_path,
+            chunks_payload,
+            allowed_dir=storage_abs,
+            require_prefix=chunks_filename,
+            create_dir=False,
+        )
+
+        # 4. Reopen and validate both before manifest publication
+        _reopen_and_validate_generation(
+            faiss_path,
+            chunks_path,
+            expected_count=expected_count,
+            expected_dim=dimension,
+        )
+
+        # 5. Fence active lease before atomically publishing index_manifest.json
+        if lease_check is not None:
+            lease_check()
+
+        document_manager.atomic_write_text(
+            manifest_path,
+            manifest_payload,
+            allowed_dir=storage_abs,
+            require_prefix=INDEX_MANIFEST_FILENAME,
+            create_dir=False,
+        )
+        manifest_published = True
+    except Exception:
+        # Clean up only incomplete unreferenced artifacts from this aborted generation
+        if not manifest_published:
+            for orphan_path in (chunks_path, faiss_path):
+                if (
+                    orphan_path.exists()
+                    and not document_manager._is_link_or_junction(orphan_path)
+                ):
+                    try:
+                        orphan_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        raise
+
+    # 6. Invalidate stale cache entries for this storage directory after publication.
+    # Intentionally preserve prior published generation files (`index.<old_gen>.faiss`,
+    # `chunks.<old_gen>.json`): concurrent cross-process readers without reader leases
+    # may still be opening or reading the superseded generation; full directory cleanup
+    # reclaims all generations upon document deletion.
+    invalidate_vector_database_cache(storage_abs)
 
     logger.info(
-        "Vector database saved (%s vectors, %s dims).",
+        "Vector database generation %s published (%s vectors, %s dims).",
+        generation_id,
         index.ntotal,
         dimension,
     )
@@ -123,57 +439,151 @@ def save_vector_database(
 
 def load_vector_database(storage_dir=VECTOR_FOLDER):
     """
-    Load the FAISS index and corresponding chunks from the specified document folder.
-    Caches loaded artifacts keyed by resolved storage path and file metadata
-    (mtime_ns + size) and never returns stale entries for modified or deleted docs.
+    Load the active FAISS index and corresponding chunks from `storage_dir`.
+    Uses `index_manifest.json` when present (rejecting any invalid manifest or
+    inconsistent generation files), or falls back cleanly to legacy
+    `index.faiss` + `chunks.json` without migrating or deleting legacy files.
     """
-    storage_path = Path(storage_dir)
-    index_path = storage_path / "index.faiss"
-    chunks_path = storage_path / "chunks.json"
+    import document_manager
 
-    if not index_path.exists():
+    try:
+        storage_abs = _validate_storage_dir(storage_dir, create_dir=False)
+        resolved_dir = str(storage_abs.resolve(strict=False))
+
+        manifest_path = document_manager.resolve_managed_path(
+            storage_abs / INDEX_MANIFEST_FILENAME,
+            storage_abs,
+            require_prefix=INDEX_MANIFEST_FILENAME,
+        )
+    except Exception:
         invalidate_vector_database_cache(storage_dir)
-        raise FileNotFoundError(
-            f"FAISS index not found: {index_path}"
+        raise
+
+    if manifest_path.exists():
+        if not manifest_path.is_file():
+            invalidate_vector_database_cache(storage_dir)
+            raise ValueError("Index manifest path is not a regular file.")
+
+        try:
+            manifest_stat = manifest_path.stat()
+            raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest, index_path, chunks_path = _validate_manifest_payload(
+                raw_manifest,
+                storage_abs,
+            )
+        except Exception as exc:
+            invalidate_vector_database_cache(storage_dir)
+            if isinstance(exc, ValueError):
+                raise
+            raise ValueError("Index manifest could not be read or parsed.") from exc
+
+        if not index_path.exists() or not index_path.is_file():
+            invalidate_vector_database_cache(storage_dir)
+            raise FileNotFoundError(f"Generation FAISS index not found: {index_path.name}")
+
+        if not chunks_path.exists() or not chunks_path.is_file():
+            invalidate_vector_database_cache(storage_dir)
+            raise FileNotFoundError(f"Generation chunks file not found: {chunks_path.name}")
+
+        idx_stat = index_path.stat()
+        chk_stat = chunks_path.stat()
+        generation_id = manifest["generation_id"]
+        cache_key = (
+            resolved_dir,
+            generation_id,
+            int(manifest_stat.st_mtime_ns),
+            int(manifest_stat.st_size),
+            int(idx_stat.st_mtime_ns),
+            int(idx_stat.st_size),
+            int(chk_stat.st_mtime_ns),
+            int(chk_stat.st_size),
         )
 
-    if not chunks_path.exists():
-        invalidate_vector_database_cache(storage_dir)
-        raise FileNotFoundError(
-            f"Chunks file not found: {chunks_path}"
+        with _VDB_CACHE_LOCK:
+            cached = _VDB_CACHE.get(cache_key)
+            if cached is not None:
+                _VDB_CACHE.move_to_end(cache_key)
+                cached_index, cached_chunks = cached
+                return cached_index, [dict(c) for c in cached_chunks]
+
+        try:
+            index, validated_chunks = _reopen_and_validate_generation(
+                index_path,
+                chunks_path,
+                expected_count=int(manifest["vector_count"]),
+                expected_dim=int(manifest["vector_dim"]),
+            )
+        except Exception:
+            invalidate_vector_database_cache(storage_dir)
+            raise
+
+    else:
+        # Backward compatibility: read legacy index.faiss + chunks.json when no manifest exists
+        try:
+            index_path = document_manager.resolve_managed_path(
+                storage_abs / "index.faiss",
+                storage_abs,
+                require_prefix="index.faiss",
+            )
+            chunks_path = document_manager.resolve_managed_path(
+                storage_abs / "chunks.json",
+                storage_abs,
+                require_prefix="chunks.json",
+            )
+        except Exception:
+            invalidate_vector_database_cache(storage_dir)
+            raise
+
+        if not index_path.exists() or not index_path.is_file():
+            invalidate_vector_database_cache(storage_dir)
+            raise FileNotFoundError(f"FAISS index not found: {index_path}")
+
+        if not chunks_path.exists() or not chunks_path.is_file():
+            invalidate_vector_database_cache(storage_dir)
+            raise FileNotFoundError(f"Chunks file not found: {chunks_path}")
+
+        idx_stat = index_path.stat()
+        chk_stat = chunks_path.stat()
+        cache_key = (
+            resolved_dir,
+            "__legacy__",
+            0,
+            0,
+            int(idx_stat.st_mtime_ns),
+            int(idx_stat.st_size),
+            int(chk_stat.st_mtime_ns),
+            int(chk_stat.st_size),
         )
 
-    idx_stat = index_path.stat()
-    chk_stat = chunks_path.stat()
-    resolved_dir = str(storage_path.resolve(strict=False))
-    cache_key = (
-        resolved_dir,
-        int(idx_stat.st_mtime_ns),
-        int(idx_stat.st_size),
-        int(chk_stat.st_mtime_ns),
-        int(chk_stat.st_size),
-    )
+        with _VDB_CACHE_LOCK:
+            cached = _VDB_CACHE.get(cache_key)
+            if cached is not None:
+                _VDB_CACHE.move_to_end(cache_key)
+                cached_index, cached_chunks = cached
+                return cached_index, [dict(c) for c in cached_chunks]
 
-    with _VDB_CACHE_LOCK:
-        cached = _VDB_CACHE.get(cache_key)
-        if cached is not None:
-            _VDB_CACHE.move_to_end(cache_key)
-            cached_index, cached_chunks = cached
-            return cached_index, [dict(c) for c in cached_chunks]
+        try:
+            index = faiss.read_index(str(index_path))
+        except Exception as exc:
+            invalidate_vector_database_cache(storage_dir)
+            raise ValueError(f"FAISS index could not be read: {index_path.name}") from exc
 
-    index = faiss.read_index(str(index_path))
+        try:
+            raw_chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            invalidate_vector_database_cache(storage_dir)
+            raise ValueError("Chunks file is unreadable or invalid JSON.") from exc
 
-    with open(chunks_path, "r", encoding="utf-8") as file:
-        chunks = json.load(file)
-
-    if index.ntotal != len(chunks):
-        invalidate_vector_database_cache(storage_dir)
-        raise ValueError(
-            "FAISS index and chunks file are inconsistent."
-        )
+        try:
+            validated_chunks = _validate_chunks(raw_chunks)
+            if int(index.d) <= 0 or int(index.ntotal) != len(validated_chunks):
+                raise ValueError("FAISS index and chunks file are inconsistent.")
+        except Exception:
+            invalidate_vector_database_cache(storage_dir)
+            raise
 
     immutable_chunks = tuple(
-        {"page": c["page"], "text": c["text"]} for c in chunks
+        {"page": c["page"], "text": c["text"]} for c in validated_chunks
     )
 
     with _VDB_CACHE_LOCK:
@@ -570,7 +980,10 @@ def search_document_wide_chunks(
 
 def build_vector_database(
     text,
-    storage_dir
+    storage_dir,
+    *,
+    lease_check: Callable[[], None] | None = None,
+    create_dir: bool = True,
 ):
     """
     Convert extracted PDF text into chunks,
@@ -594,7 +1007,9 @@ def build_vector_database(
     save_vector_database(
         chunks,
         embeddings,
-        storage_dir=storage_dir
+        storage_dir=storage_dir,
+        lease_check=lease_check,
+        create_dir=create_dir,
     )
 
     return {

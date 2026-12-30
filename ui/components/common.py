@@ -9,7 +9,13 @@ from typing import Any
 
 import streamlit as st
 
-from ui.services import get_max_upload_size_mb, ingest_pdf, log_and_format_error
+from db.config import is_postgres_mode
+from ui.services import (
+    get_max_upload_size_mb,
+    ingest_pdf,
+    log_and_format_error,
+    submit_pdf_for_background_processing,
+)
 from ui.state import open_document_workspace
 from ui.theme import lucide_icon
 
@@ -125,6 +131,13 @@ def render_pdf_upload_widget(uploader_key: str) -> None:
         raw_bytes = uploaded_file.getvalue()
         size_mb = len(raw_bytes) / (1024 * 1024)
         size_label = f"{size_mb:.2f} MB" if size_mb >= 0.1 else f"{len(raw_bytes) / 1024:.1f} KB"
+        pg_mode = is_postgres_mode()
+        ready_hint = (
+            "Queued for background OCR & FAISS indexing"
+            if pg_mode
+            else "Ready for OCR & FAISS indexing"
+        )
+        action_label = "Upload & Queue" if pg_mode else "Process & Open"
 
         col_info, col_action = st.columns([3.1, 1.25], vertical_alignment="center")
         with col_info:
@@ -137,14 +150,14 @@ def render_pdf_upload_widget(uploader_key: str) -> None:
                         <div style="font-weight:600;font-size:0.87rem;color:#111827;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
                             {html.escape(uploaded_file.name)}
                         </div>
-                        <div style="font-size:0.77rem;color:#64748B;">Selected · {size_label} · Ready for OCR & FAISS indexing</div>
+                        <div style="font-size:0.77rem;color:#64748B;">Selected · {size_label} · {ready_hint}</div>
                     </div>
                 </div>
                 """
             )
         with col_action:
             process_clicked = st.button(
-                "Process & Open",
+                action_label,
                 type="primary",
                 icon=":material/bolt:",
                 width="stretch",
@@ -156,7 +169,30 @@ def render_pdf_upload_widget(uploader_key: str) -> None:
 
 
 def _run_ingestion_pipeline(uploaded_file: Any) -> None:
-    """Execute backend PDF extraction, embedding, and FAISS index creation with live status."""
+    """
+    Handle PDF upload completion:
+    - In PostgreSQL mode: validate/save PDF and enqueue an `ocr_index` background
+      job without running OCR, embeddings, or FAISS inside the Streamlit request.
+    - In local mode: preserve existing synchronous OCR + embedding + FAISS ingestion.
+    """
+    if is_postgres_mode():
+        try:
+            with st.spinner("Validating PDF and queuing background processing..."):
+                queued_res = submit_pdf_for_background_processing(uploaded_file)
+            doc_name = queued_res["document"]["original_filename"]
+            pages = queued_res["document"].get("total_pages", 0)
+            st.session_state["upload_queued_notice"] = (
+                f"Uploaded '{doc_name}' ({pages} pages) and queued background OCR & indexing."
+            )
+            st.toast(
+                f"Queued {doc_name} for background processing.",
+                icon=":material/schedule:",
+            )
+            st.rerun()
+        except Exception as exc:
+            st.error(log_and_format_error("PDF upload and queuing", exc))
+        return
+
     progress_bar = st.progress(0.0)
     stage_box = st.empty()
     _render_pipeline_stages(stage_box, "active", "pending", "pending", "Starting...")

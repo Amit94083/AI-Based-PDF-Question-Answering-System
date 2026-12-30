@@ -40,6 +40,7 @@ from ui.views.about import render_about_page
 from ui.views.dashboard import render_dashboard
 from ui.views.documents import render_documents_page
 from ui.views.history import render_history_page
+from ui.views.jobs import render_jobs_page
 from ui.views.settings import render_settings_page
 from ui.views.workspace import render_workspace
 
@@ -113,6 +114,8 @@ def main() -> None:
         render_workspace(documents)
     elif page == "My Documents":
         render_documents_page(documents)
+    elif page == "Background Jobs":
+        render_jobs_page(documents)
     elif page == "Chat History":
         render_history_page(documents)
     elif page == "Settings":

@@ -29,11 +29,17 @@ import ai_provider
 from app_logging import get_logger, redact_sensitive_text, sanitize_error_message
 from db.config import get_db_session, is_postgres_mode
 from db.repositories import (
+    ACTIVE_JOB_STATUSES,
+    DuplicateActiveJobError,
+    InvalidJobStateError,
     OwnershipViolationError,
     create_document as db_create_document,
     delete_document_for_user as db_delete_document_for_user,
+    enqueue_processing_job as db_enqueue_processing_job,
     get_document_for_user as db_get_document_for_user,
     list_documents_for_user as db_list_documents_for_user,
+    list_processing_jobs_for_user as db_list_processing_jobs_for_user,
+    request_job_cancellation as db_request_job_cancellation,
 )
 import document_manager
 import document_summarizer
@@ -42,6 +48,21 @@ import full_pdf_ocr
 import qa_engine
 import text_processor
 import vector_database
+from ui.queue_service import (
+    QueueModeError,
+    cancel_active_jobs_for_document,
+    cancel_job,
+    enqueue_ocr_job,
+    enqueue_summary_job,
+    get_active_job_for_document,
+    get_job_status,
+    get_latest_job_for_document,
+    get_queue_overview_for_user,
+    list_document_jobs,
+    list_user_documents_with_status,
+    retry_job,
+    serialize_processing_job,
+)
 
 
 logger = get_logger()
@@ -82,6 +103,14 @@ def format_friendly_error(
             "The document content could not be condensed within the configured summary size limits. "
             "Please try regenerating or reducing batch size."
         )
+    if isinstance(raw_error, QueueModeError):
+        return "Background queue operations are available only in PostgreSQL mode."
+    if isinstance(raw_error, DuplicateActiveJobError):
+        return "A background job of this type is already queued or running for this document."
+    if isinstance(raw_error, InvalidJobStateError):
+        return "This job state has changed. Click Refresh Status to load the latest state."
+    if isinstance(raw_error, OwnershipViolationError):
+        return "This document or job is no longer available in your workspace."
     if isinstance(raw_error, document_manager.PDFValidationError):
         return redact_sensitive_text(str(raw_error))
     if isinstance(raw_error, ValueError) or "please enter" in text or "cannot be empty" in text:
@@ -768,6 +797,71 @@ def retry_orphan_tenant_cleanup(
     return _remove_orphan_tenant_cleanup(uid, doc_hex)
 
 
+def _validate_document_vector_index(storage_dir: str | Path) -> dict[str, Any]:
+    """
+    Validate a document's active vector index via `vector_database.load_vector_database()`.
+    Uses `index_manifest.json` as the single source of truth for generation-based storage,
+    supports legacy `index.faiss` + `chunks.json` when no manifest exists, and preserves
+    path containment and symlink/junction checks without trusting arbitrary filenames.
+    """
+    if storage_dir is None or not str(storage_dir).strip() or "\x00" in str(storage_dir):
+        raise ValueError("Invalid vector storage directory.")
+
+    storage_abs = Path(os.path.abspath(str(storage_dir)))
+    index, chunks = vector_database.load_vector_database(storage_abs)
+
+    manifest_path = document_manager.resolve_managed_path(
+        storage_abs / vector_database.INDEX_MANIFEST_FILENAME,
+        storage_abs,
+        require_prefix=vector_database.INDEX_MANIFEST_FILENAME,
+    )
+    if manifest_path.exists():
+        manifest_stat = manifest_path.stat()
+        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest, idx_path, chk_path = vector_database._validate_manifest_payload(
+            raw_manifest,
+            storage_abs,
+        )
+        idx_stat = idx_path.stat()
+        chk_stat = chk_path.stat()
+        gen_id = str(manifest["generation_id"])
+        cache_sig = (
+            f"gen:{gen_id}:{int(manifest_stat.st_mtime_ns)}:{int(manifest_stat.st_size)}:"
+            f"{int(idx_stat.st_mtime_ns)}:{int(idx_stat.st_size)}:"
+            f"{int(chk_stat.st_mtime_ns)}:{int(chk_stat.st_size)}"
+        )
+        fmt = "generation"
+    else:
+        idx_path = document_manager.resolve_managed_path(
+            storage_abs / "index.faiss",
+            storage_abs,
+            require_prefix="index.faiss",
+        )
+        chk_path = document_manager.resolve_managed_path(
+            storage_abs / "chunks.json",
+            storage_abs,
+            require_prefix="chunks.json",
+        )
+        idx_stat = idx_path.stat()
+        chk_stat = chk_path.stat()
+        gen_id = "__legacy__"
+        cache_sig = (
+            f"legacy:{int(idx_stat.st_mtime_ns)}:{int(idx_stat.st_size)}:"
+            f"{int(chk_stat.st_mtime_ns)}:{int(chk_stat.st_size)}"
+        )
+        fmt = "legacy"
+
+    return {
+        "format": fmt,
+        "generation_id": gen_id,
+        "index": index,
+        "chunks": chunks,
+        "index_path": idx_path,
+        "chunks_path": chk_path,
+        "cache_sig": cache_sig,
+    }
+
+
 def _validate_tenant_artifact(
     assigned_dir: Path,
     filename: str,
@@ -856,10 +950,20 @@ def _resolve_trusted_pg_document_paths(
         raise FileNotFoundError("Document PDF file could not be found in assigned storage.")
 
     if require_index:
-        _validate_tenant_artifact(assigned_dir, "index.faiss", require_exists=True)
-        _validate_tenant_artifact(assigned_dir, "chunks.json", require_exists=True)
+        _validate_document_vector_index(assigned_dir)
     else:
-        for opt_name in ("index.faiss", "chunks.json", "extracted_text.txt", "extraction_report.txt", "summary_cache.json"):
+        document_manager.resolve_managed_path(
+            assigned_dir / vector_database.INDEX_MANIFEST_FILENAME,
+            assigned_dir,
+            require_prefix=vector_database.INDEX_MANIFEST_FILENAME,
+        )
+        for opt_name in (
+            "index.faiss",
+            "chunks.json",
+            "extracted_text.txt",
+            "extraction_report.txt",
+            "summary_cache.json",
+        ):
             _validate_tenant_artifact(assigned_dir, opt_name, require_exists=False)
 
     return uid, db_doc, assigned_dir, safe_pdf_path
@@ -965,6 +1069,43 @@ def ingest_pdf(
             )
             file_bytes = pdf_path.read_bytes() if pdf_path.exists() else b""
             sha256_hex = hashlib.sha256(file_bytes).hexdigest()
+            from auth.service import AuthError
+            from db.config import DatabaseConfigError
+            from db.repositories import IdentityConflictError, InactiveUserError
+            from sqlalchemy.exc import SQLAlchemyError
+
+            active_index_key: str | None = None
+            active_chunks_key: str | None = None
+            try:
+                idx_meta = _validate_document_vector_index(assigned_dir)
+                active_index_key = str(idx_meta["index_path"])
+                active_chunks_key = str(idx_meta["chunks_path"])
+            except (
+                AuthError,
+                OwnershipViolationError,
+                InactiveUserError,
+                IdentityConflictError,
+                DatabaseConfigError,
+                SQLAlchemyError,
+                document_manager.PDFValidationError,
+            ):
+                raise
+            except (FileNotFoundError, ValueError, OSError) as exc:
+                logger.warning(
+                    "Vector index validation unavailable during ingestion for document %s (%s).",
+                    doc_id_hex,
+                    type(exc).__name__,
+                )
+                active_index_key = None
+                active_chunks_key = None
+
+            extracted_txt_path = _validate_tenant_artifact(
+                assigned_dir,
+                "extracted_text.txt",
+                require_exists=False,
+            )
+            extracted_txt_key = str(extracted_txt_path) if extracted_txt_path is not None else None
+
             with get_db_session() as session:
                 db_doc = db_create_document(
                     session,
@@ -972,9 +1113,9 @@ def ingest_pdf(
                     document_id=doc_id_hex,
                     original_filename=result["original_filename"],
                     pdf_storage_key=str(pdf_path),
-                    index_storage_key=str(assigned_dir / "index.faiss"),
-                    chunks_storage_key=str(assigned_dir / "chunks.json"),
-                    extracted_text_key=str(assigned_dir / "extracted_text.txt"),
+                    index_storage_key=active_index_key,
+                    chunks_storage_key=active_chunks_key,
+                    extracted_text_key=extracted_txt_key,
                     file_size_bytes=len(file_bytes),
                     sha256_hash=sha256_hex,
                     total_pages=int(result.get("total_pages", 0)),
@@ -1023,6 +1164,110 @@ def ingest_pdf(
     return result
 
 
+def submit_pdf_for_background_processing(
+    uploaded_file: Any,
+    user_id: uuid.UUID | str | None = None,
+) -> dict[str, Any]:
+    """
+    PostgreSQL-mode non-blocking upload handler:
+    1. Validates PDF upload (%PDF- signature, encryption, page & size limits) and
+       atomically stores the PDF in the tenant namespace without running OCR or FAISS.
+    2. Creates the `Document` row (`status='pending'`) and `ocr_index` `ProcessingJob`
+       in one atomic database transaction.
+    3. Cleans up tenant files (and records orphan recovery if cleanup fails) on any
+       pre-commit failure.
+    """
+    if not is_postgres_mode():
+        raise QueueModeError(
+            "Background PDF submission requires APP_STORAGE_MODE=postgres."
+        )
+
+    pg_uid = _resolve_pg_user_id(user_id)
+    saved = document_manager.save_uploaded_pdf(uploaded_file, tenant_user_id=pg_uid)
+    doc_id_hex = str(saved["document_id"])
+    assigned_dir: Path | None = None
+    db_committed = False
+
+    try:
+        assigned_dir = document_manager.get_tenant_document_dir(pg_uid, doc_id_hex)
+        pdf_path = document_manager.resolve_managed_path(
+            saved["pdf_path"],
+            assigned_dir,
+            require_prefix=f"{doc_id_hex}_",
+        )
+        file_bytes = pdf_path.read_bytes() if pdf_path.exists() else b""
+        if not file_bytes:
+            raise document_manager.PDFValidationError("Saved PDF file is empty.")
+        sha256_hex = hashlib.sha256(file_bytes).hexdigest()
+        total_pages = int(saved.get("validated_pages") or 0)
+
+        with get_db_session() as session:
+            db_doc = db_create_document(
+                session,
+                user_id=pg_uid,
+                document_id=doc_id_hex,
+                original_filename=saved["original_filename"],
+                pdf_storage_key=str(pdf_path),
+                index_storage_key=None,
+                chunks_storage_key=None,
+                extracted_text_key=None,
+                file_size_bytes=len(file_bytes),
+                sha256_hash=sha256_hex,
+                total_pages=total_pages,
+                successful_pages=0,
+                failed_pages=0,
+                total_chunks=0,
+                status="pending",
+            )
+            db_job = db_enqueue_processing_job(
+                session,
+                user_id=pg_uid,
+                document_id=db_doc.id,
+                job_type="ocr_index",
+                total_units=total_pages,
+                options_json={},
+                return_existing_active=False,
+            )
+            doc_dict = _db_doc_to_ui_dict(db_doc)
+            job_dict = serialize_processing_job(db_job, document_name=db_doc.original_filename)
+        db_committed = True
+    except Exception:
+        if not db_committed:
+            target_dir = assigned_dir or document_manager.get_tenant_document_dir(pg_uid, doc_id_hex)
+            cleanup_err_type = "CleanupIncomplete"
+            try:
+                document_manager.delete_tenant_document_files(pg_uid, doc_id_hex)
+            except Exception as cleanup_exc:
+                cleanup_err_type = type(cleanup_exc).__name__
+
+            still_present = bool(
+                str(target_dir)
+                and (target_dir.exists() or document_manager._is_link_or_junction(target_dir))
+            )
+            if cleanup_err_type != "CleanupIncomplete" or still_present:
+                logger.warning(
+                    "Failed cleaning tenant artifacts after queued upload error for document %s (%s).",
+                    doc_id_hex,
+                    cleanup_err_type,
+                )
+                _record_orphan_tenant_cleanup(
+                    pg_uid,
+                    doc_id_hex,
+                    target_dir,
+                    reason="background_upload_db_failure",
+                    error_type=cleanup_err_type,
+                )
+            invalidate_documents_cache()
+        raise
+
+    invalidate_documents_cache()
+    return {
+        "document": doc_dict,
+        "job": job_dict,
+        "queued": True,
+    }
+
+
 def remove_document(
     document_id: str,
     user_id: uuid.UUID | str | None = None,
@@ -1035,7 +1280,14 @@ def remove_document(
         doc_uuid = uuid.UUID(document_id.strip())
 
         with get_db_session() as session:
-            owned = db_get_document_for_user(session, doc_uuid, uid)
+            from db.models import Document
+            from sqlalchemy import select
+
+            owned = session.execute(
+                select(Document)
+                .where(Document.id == doc_uuid, Document.user_id == uid)
+                .with_for_update()
+            ).scalar_one_or_none()
             if owned is None:
                 raise OwnershipViolationError("Document does not exist or belongs to another user.")
             doc_hex = owned.id.hex
@@ -1058,10 +1310,34 @@ def remove_document(
                     require_prefix=doc_hex,
                 )
 
+            jobs = db_list_processing_jobs_for_user(
+                session,
+                uid,
+                document_id=doc_uuid,
+                limit=50,
+            )
+            active_jobs = [j for j in jobs if j.status in ACTIVE_JOB_STATUSES]
+            for active_job in active_jobs:
+                try:
+                    db_request_job_cancellation(
+                        session,
+                        job_id=active_job.id,
+                        user_id=uid,
+                    )
+                except InvalidJobStateError:
+                    pass
+            if active_jobs:
+                logger.info(
+                    "Marked %s active job(s) for cancellation while deleting document %s.",
+                    len(active_jobs),
+                    doc_hex,
+                )
+
             deleted = db_delete_document_for_user(session, doc_uuid, uid)
             if not deleted:
                 raise OwnershipViolationError("Document does not exist or belongs to another user.")
 
+        vector_database.invalidate_vector_database_cache()
         invalidate_documents_cache()
         cleanup_ok = False
         cleanup_err_type = "CleanupIncomplete"
@@ -1332,17 +1608,38 @@ def get_dashboard_stats(
     if pg_uid is not None:
         from auth.service import AuthError
         from db.config import DatabaseConfigError
-        from db.repositories import InactiveUserError
+        from db.repositories import IdentityConflictError, InactiveUserError
         from sqlalchemy.exc import SQLAlchemyError
 
     for doc in documents:
         if pg_uid is not None:
             doc_id = doc.get("document_id")
             try:
-                if check_document_index_exists(document_id=doc_id, user_id=pg_uid):
+                if check_document_index_exists is _DEFAULT_CHECK_DOCUMENT_INDEX_EXISTS:
+                    idx_meta = _inspect_document_vector_index(
+                        document_id=doc_id,
+                        user_id=pg_uid,
+                    )
+                elif check_document_index_exists(document_id=doc_id, user_id=pg_uid):
+                    idx_meta = _inspect_document_vector_index(
+                        document_id=doc_id,
+                        user_id=pg_uid,
+                    )
+                else:
+                    idx_meta = None
+
+                if idx_meta is not None:
                     verified_indexes += 1
-                    total_vectors += max(0, int(doc.get("total_chunks", 0)))
-            except (AuthError, InactiveUserError, DatabaseConfigError, SQLAlchemyError):
+                    total_vectors += max(0, int(idx_meta["index"].ntotal))
+            except (
+                AuthError,
+                OwnershipViolationError,
+                InactiveUserError,
+                IdentityConflictError,
+                DatabaseConfigError,
+                SQLAlchemyError,
+                document_manager.PDFValidationError,
+            ):
                 raise
             except Exception as exc:
                 logger.warning(
@@ -1352,14 +1649,17 @@ def get_dashboard_stats(
                 )
         else:
             storage_dir = doc.get("storage_dir", "")
-            if not storage_dir:
-                continue
-            base = Path(storage_dir)
-            index_path = base / "index.faiss"
-            chunks_path = base / "chunks.json"
-            if index_path.exists() and chunks_path.exists():
-                verified_indexes += 1
-                total_vectors += max(0, int(doc.get("total_chunks", 0)))
+            if storage_dir:
+                if check_document_index_exists is _DEFAULT_CHECK_DOCUMENT_INDEX_EXISTS:
+                    idx_meta = _inspect_document_vector_index(storage_dir=storage_dir)
+                elif check_document_index_exists(storage_dir=storage_dir):
+                    idx_meta = _inspect_document_vector_index(storage_dir=storage_dir)
+                else:
+                    idx_meta = None
+
+                if idx_meta is not None:
+                    verified_indexes += 1
+                    total_vectors += max(0, int(idx_meta["index"].ntotal))
 
     if total_documents == 0:
         vdb_status = "Standby"
@@ -1644,10 +1944,8 @@ def get_failed_ocr_pages(
 def _lookup_page_excerpts_cached(
     tenant_scope: str,
     resolved_storage_dir: str,
-    chunks_mtime_ns: int,
-    chunks_size: int,
-    index_mtime_ns: int,
-    index_size: int,
+    index_version_sig: str,
+    has_valid_index: bool,
     page_tuple: tuple[int, ...],
     clean_query: str,
 ) -> dict[int, str]:
@@ -1655,16 +1953,8 @@ def _lookup_page_excerpts_cached(
     Cache query-ranked and fallback excerpt lookups per tenant+document+index version+query
     so historical conversation reruns never repeat embedding/FAISS inference.
     """
-    del tenant_scope, chunks_mtime_ns, chunks_size, index_mtime_ns, index_size
+    del tenant_scope, index_version_sig
     base = Path(resolved_storage_dir)
-    chunks_path = base / "chunks.json"
-    if not chunks_path.exists():
-        return {}
-    try:
-        with open(chunks_path, "r", encoding="utf-8") as file:
-            chunks = json.load(file)
-    except (OSError, json.JSONDecodeError):
-        return {}
 
     def _preview(text: str) -> str:
         clean = text.strip()
@@ -1673,25 +1963,47 @@ def _lookup_page_excerpts_cached(
     excerpts: dict[int, str] = {}
     remaining = set(page_tuple)
 
-    if clean_query and chunks and (base / "index.faiss").exists():
+    if has_valid_index:
         try:
-            ranked_hits = vector_database.search_similar_chunks(
-                clean_query,
-                top_k=len(chunks),
-                storage_dir=str(base),
-            )
-            for hit in ranked_hits:
-                p = hit.get("page")
-                if p in remaining and p not in excerpts:
-                    txt = str(hit.get("text") or "").strip()
-                    if txt:
-                        excerpts[p] = _preview(txt)
-            remaining -= set(excerpts.keys())
-        except Exception as exc:
-            logger.debug("Query-ranked excerpt lookup skipped (%s): %s", base.name, exc)
+            index, chunks = vector_database.load_vector_database(str(base))
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            logger.debug("Vector index excerpt lookup skipped (%s): %s", base.name, type(exc).__name__)
+            return {}
 
-    if remaining:
+        if clean_query and chunks and int(getattr(index, "ntotal", 0)) > 0:
+            try:
+                ranked_hits = vector_database.search_similar_chunks(
+                    clean_query,
+                    top_k=len(chunks),
+                    storage_dir=str(base),
+                )
+                for hit in ranked_hits:
+                    p = hit.get("page")
+                    if p in remaining and p not in excerpts:
+                        txt = str(hit.get("text") or "").strip()
+                        if txt:
+                            excerpts[p] = _preview(txt)
+                remaining -= set(excerpts.keys())
+            except Exception as exc:
+                logger.debug("Query-ranked excerpt lookup skipped (%s): %s", base.name, type(exc).__name__)
+    else:
+        # Legacy fallback when only standalone chunks.json exists without a manifest or FAISS index
+        try:
+            chunks_path = document_manager.resolve_managed_path(
+                base / "chunks.json",
+                base,
+                require_prefix="chunks.json",
+            )
+            if not chunks_path.exists():
+                return {}
+            chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            return {}
+
+    if remaining and isinstance(chunks, list):
         for chunk in chunks:
+            if not isinstance(chunk, dict):
+                continue
             page = chunk.get("page")
             if page in remaining and page not in excerpts:
                 txt = str(chunk.get("text") or "").strip()
@@ -1712,8 +2024,8 @@ def get_page_chunk_excerpts(
     """
     Return grounded context excerpts per page, preferring:
     1. Exact winning-chunk excerpt stored on `sources` (when available),
-    2. Cached highest-scoring FAISS match on each page for `query` (when query & index exist),
-    3. Sensible fallback to the first stored chunk on that page in chunks.json.
+    2. Cached highest-scoring FAISS match on each page for `query` (generation or legacy index),
+    3. Sensible fallback to the first stored chunk on that page.
     """
     target_pages = list(page_numbers) if page_numbers is not None else []
 
@@ -1721,14 +2033,11 @@ def get_page_chunk_excerpts(
         uid, db_doc, base, _ = _resolve_trusted_pg_document_paths(
             document_id,
             user_id=user_id,
+            require_index=False,
         )
-        chunks_path = _validate_tenant_artifact(base, "chunks.json")
-        index_path = _validate_tenant_artifact(base, "index.faiss")
         scope = f"pg:{uid.hex}:{db_doc.id.hex}"
     else:
-        base = Path(storage_dir)
-        chunks_path = base / "chunks.json"
-        index_path = base / "index.faiss"
+        base = Path(storage_dir) if storage_dir and str(storage_dir).strip() else None
         scope = "local"
 
     if not target_pages:
@@ -1752,35 +2061,63 @@ def get_page_chunk_excerpts(
                 excerpts[p] = _preview(ex)
 
     remaining_ordered = [p for p in target_pages if p not in excerpts]
-    if not remaining_ordered:
+    if not remaining_ordered or base is None:
         return excerpts
 
-    if chunks_path is None or not chunks_path.exists():
-        return excerpts
+    from auth.service import AuthError
+    from db.config import DatabaseConfigError
+    from db.repositories import IdentityConflictError, InactiveUserError
+    from sqlalchemy.exc import SQLAlchemyError
 
+    has_valid_index = False
+    index_version_sig = ""
     try:
-        chk_st = chunks_path.stat()
-        chk_sig = (int(chk_st.st_mtime_ns), int(chk_st.st_size))
-    except OSError:
-        return excerpts
+        idx_meta = _validate_document_vector_index(base)
+        has_valid_index = True
+        index_version_sig = str(idx_meta["cache_sig"])
+    except (
+        AuthError,
+        OwnershipViolationError,
+        InactiveUserError,
+        IdentityConflictError,
+        DatabaseConfigError,
+        SQLAlchemyError,
+    ):
+        raise
+    except (FileNotFoundError, ValueError, OSError):
+        # Allow standalone chunks.json fallback ONLY when no manifest or FAISS index exists
+        try:
+            manifest_probe = base / vector_database.INDEX_MANIFEST_FILENAME
+            faiss_probe = base / "index.faiss"
+            if (
+                manifest_probe.exists()
+                or document_manager._is_link_or_junction(manifest_probe)
+                or faiss_probe.exists()
+                or document_manager._is_link_or_junction(faiss_probe)
+            ):
+                return excerpts
+            chunks_path = (
+                _validate_tenant_artifact(base, "chunks.json", require_exists=False)
+                if is_postgres_mode()
+                else document_manager.resolve_managed_path(
+                    base / "chunks.json",
+                    base,
+                    require_prefix="chunks.json",
+                )
+            )
+            if chunks_path is None or not chunks_path.exists():
+                return excerpts
+            chk_st = chunks_path.stat()
+            index_version_sig = f"chunks_only:{int(chk_st.st_mtime_ns)}:{int(chk_st.st_size)}"
+        except (OSError, ValueError):
+            return excerpts
 
-    try:
-        if index_path is not None and index_path.exists():
-            idx_st = index_path.stat()
-            idx_sig = (int(idx_st.st_mtime_ns), int(idx_st.st_size))
-        else:
-            idx_sig = (0, -1)
-    except OSError:
-        idx_sig = (0, -1)
-
-    resolved_dir = str(base.resolve(strict=False))
+    resolved_dir = str(Path(os.path.abspath(str(base))).resolve(strict=False))
     cached_lookup = _lookup_page_excerpts_cached(
         scope,
         resolved_dir,
-        chk_sig[0],
-        chk_sig[1],
-        idx_sig[0],
-        idx_sig[1],
+        index_version_sig,
+        has_valid_index,
         tuple(dict.fromkeys(remaining_ordered)),
         (query or "").strip(),
     )
@@ -1929,24 +2266,66 @@ def normalize_source_references(
     return valid
 
 
+def _inspect_document_vector_index(
+    storage_dir: str = "",
+    document_id: str | None = None,
+    user_id: uuid.UUID | str | None = None,
+) -> dict[str, Any] | None:
+    """
+    Authorize (in PostgreSQL mode) and validate the active vector index, returning its
+    validated metadata (`index`, `chunks`, paths, `cache_sig`) or None on expected
+    missing/invalid artifacts while propagating auth, ownership, and DB errors.
+    """
+    from auth.service import AuthError
+    from db.config import DatabaseConfigError
+    from db.repositories import IdentityConflictError, InactiveUserError
+    from sqlalchemy.exc import SQLAlchemyError
+
+    if is_postgres_mode():
+        _, _, base, _ = _resolve_trusted_pg_document_paths(
+            document_id,
+            user_id=user_id,
+            require_index=False,
+        )
+        target: str | Path = base
+    else:
+        if not storage_dir or not str(storage_dir).strip():
+            return None
+        target = storage_dir
+
+    try:
+        return _validate_document_vector_index(target)
+    except (
+        AuthError,
+        OwnershipViolationError,
+        InactiveUserError,
+        IdentityConflictError,
+        DatabaseConfigError,
+        SQLAlchemyError,
+    ):
+        raise
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        logger.debug("Vector index validation failed (%s).", type(exc).__name__)
+        return None
+
+
 def check_document_index_exists(
     storage_dir: str = "",
     document_id: str | None = None,
     user_id: uuid.UUID | str | None = None,
 ) -> bool:
-    """Verify whether FAISS index and chunks file exist inside authorized storage."""
-    if is_postgres_mode():
-        _, _, base, _ = _resolve_trusted_pg_document_paths(
-            document_id,
+    """Verify whether a valid active FAISS index (generation or legacy) and chunks exist."""
+    return (
+        _inspect_document_vector_index(
+            storage_dir=storage_dir,
+            document_id=document_id,
             user_id=user_id,
         )
-        return (
-            _validate_tenant_artifact(base, "index.faiss") is not None
-            and _validate_tenant_artifact(base, "chunks.json") is not None
-        )
+        is not None
+    )
 
-    base = Path(storage_dir)
-    return (base / "index.faiss").exists() and (base / "chunks.json").exists()
+
+_DEFAULT_CHECK_DOCUMENT_INDEX_EXISTS = check_document_index_exists
 
 
 # ==========================================

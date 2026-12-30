@@ -13,21 +13,28 @@ from typing import Any
 import streamlit as st
 
 from db.config import is_postgres_mode
+from db.repositories import InvalidJobStateError, OwnershipViolationError
 from ui.components.common import render_empty_state
 from ui.services import (
     ask_document_question,
+    cancel_job,
     check_document_index_exists,
+    enqueue_summary_job,
     extract_cited_pages,
     format_file_size,
     format_friendly_error,
+    get_active_job_for_document,
     get_cached_document_summary,
     get_extracted_page_text,
     get_failed_ocr_pages,
+    get_latest_job_for_document,
     get_page_chunk_excerpts,
     inspect_document_coverage,
+    invalidate_documents_cache,
     log_and_format_error,
     normalize_source_references,
     render_pdf_page,
+    retry_job,
     run_full_document_summary,
     safe_page_number,
 )
@@ -41,6 +48,7 @@ from ui.state import (
     navigate_to_citation_page,
     open_conversation,
     open_document_workspace,
+    reconcile_workspace_state,
     set_viewer_page,
 )
 from ui.theme import lucide_icon
@@ -362,6 +370,14 @@ def _render_full_summary_panel(doc: dict[str, Any]) -> None:
     is_mapping_done = bool(cached and cache_status in ("mapping_done", "mapping_completed"))
     is_completed = bool(cached and cache_status == "completed" and cached.get("final_summary"))
 
+    pg_mode = is_postgres_mode()
+    active_sum_job = get_active_job_for_document(doc_id, "summarize") if pg_mode else None
+    latest_sum_job = (
+        active_sum_job
+        if active_sum_job is not None
+        else (get_latest_job_for_document(doc_id, "summarize") if pg_mode else None)
+    )
+
     # Coverage Banner
     cov_pill_cls = "status-pill-success" if coverage["coverage_complete"] else "status-pill-warn"
     cov_pill_txt = (
@@ -395,78 +411,194 @@ def _render_full_summary_panel(doc: dict[str, Any]) -> None:
             parts.append(f"OCR failed on {len(failed_ocr)} page(s): Page(s) {failed_nums}")
         if empty_pages:
             empty_nums = ", ".join(str(p) for p in empty_pages)
-            parts.append(f"Empty extracted text on Page(s) {empty_nums}")
+            parts.append(f"Empty extracted text on Page(s) {empty_pages if not empty_pages else empty_nums}")
         st.warning(
             "Incomplete page text detected: "
             + "; ".join(parts)
             + ". These missing pages are excluded rather than fabricated."
         )
 
-    # Action bar
-    act_c1, act_c2 = st.columns([2.2, 1.4], vertical_alignment="center")
-    with act_c1:
-        if is_reduce_failed or is_mapping_done:
-            tot_b = cached.get("total_batches", 0)
-            btn_label = (
-                f"Retry Final Reduction ({tot_b}/{tot_b} batches saved)"
-                if is_reduce_failed
-                else f"Run Final Reduction ({tot_b}/{tot_b} batches saved)"
-            )
-            if st.button(
-                btn_label,
-                type="primary",
-                icon=":material/replay:",
-                width="stretch",
-                key=f"retry_reduce_sum_{doc_id}",
-                help="All Map batches are saved. Run only the hierarchical reduction stage.",
-            ):
-                st.session_state.trigger_full_summary = True
-                st.session_state.force_refresh_summary = False
-        elif is_partial:
-            done_b = cached.get("completed_batches", 0)
-            tot_b = cached.get("total_batches", 0)
-            if st.button(
-                f"Resume Summarization ({done_b}/{tot_b} batches)",
-                type="primary",
-                icon=":material/play_arrow:",
-                width="stretch",
-                key=f"resume_sum_{doc_id}",
-            ):
-                st.session_state.trigger_full_summary = True
-                st.session_state.force_refresh_summary = False
-        elif not is_completed:
-            if st.button(
-                "Summarize Entire Document",
-                type="primary",
-                icon=":material/summarize:",
-                width="stretch",
-                key=f"start_sum_{doc_id}",
-            ):
-                st.session_state.trigger_full_summary = True
-                st.session_state.force_refresh_summary = False
-        else:
-            st.caption(
-                f"Cached summary ready ({cached.get('summarized_pages_count', covered_count)}/{actual_total} pages across {cached.get('total_batches', 0)} batches)."
-            )
+    # Run or enqueue Map-Reduce Pipeline when triggered
+    should_run_summary = bool(st.session_state.get("trigger_full_summary", False))
+    st.session_state.trigger_full_summary = False
+    force_refresh_requested = bool(st.session_state.get("force_refresh_summary", False))
+    st.session_state.force_refresh_summary = False
 
-    with act_c2:
-        if is_completed or is_partial or is_reduce_failed or is_mapping_done:
+    if pg_mode and should_run_summary:
+            try:
+                enqueued = enqueue_summary_job(
+                    doc_id,
+                    force_refresh=force_refresh_requested,
+                    return_existing_active=True,
+                )
+                st.toast(
+                    "Summarization queued for background worker."
+                    if enqueued.get("status") == "queued"
+                    else "A summarization job is already active for this document.",
+                    icon=":material/schedule:",
+                )
+                st.rerun()
+            except OwnershipViolationError:
+                invalidate_documents_cache()
+                st.toast("This document is no longer available.", icon=":material/info:")
+                st.rerun()
+            except InvalidJobStateError as exc:
+                st.warning(str(exc))
+            except Exception as exc:
+                st.error(log_and_format_error("background summarization", exc))
+
+    # Active PostgreSQL worker job status / progress / cancel controls
+    if pg_mode and active_sum_job is not None:
+        job_id_str = active_sum_job["job_id"]
+        job_status = active_sum_job["status"]
+        job_stage = active_sum_job.get("stage", job_status)
+        is_cancelling = bool(active_sum_job.get("is_cancelling"))
+        done_u = int(active_sum_job.get("completed_units", 0))
+        tot_u = int(active_sum_job.get("total_units", 0))
+        pct = float(active_sum_job.get("progress_pct", 0.0))
+
+        if is_cancelling:
+            st.warning("Cancellation requested — waiting for the background worker to stop safely...")
+        elif job_status == "running":
+            unit_txt = f" ({done_u}/{tot_u} batches)" if tot_u > 0 else ""
+            st.info(f"Background summarization is running (stage: {job_stage}){unit_txt}.")
+        elif job_status == "retry_scheduled":
+            st.warning(
+                f"Background summarization paused for automatic retry "
+                f"(attempt {active_sum_job.get('attempt_count', 1)}/{active_sum_job.get('max_attempts', 3)})."
+            )
+        else:
+            st.info("Background summarization job is queued and waiting for an available worker.")
+
+        st.progress(max(0.0, min(1.0, pct)))
+        jc1, jc2 = st.columns(2)
+        with jc1:
             if st.button(
-                "Regenerate",
+                "Cancel Summary Job",
+                type="secondary",
+                icon=":material/cancel:",
+                disabled=is_cancelling,
+                width="stretch",
+                key=f"sum_cancel_{doc_id}_{job_id_str}",
+            ):
+                try:
+                    cancel_job(job_id_str)
+                    st.toast("Cancellation requested for summarization job.", icon=":material/cancel:")
+                    st.rerun()
+                except (InvalidJobStateError, OwnershipViolationError):
+                    st.toast("Summary job has already finished or been removed.", icon=":material/info:")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(log_and_format_error("summary job cancellation", exc))
+        with jc2:
+            if st.button(
+                "Refresh Status",
                 type="secondary",
                 icon=":material/refresh:",
                 width="stretch",
-                key=f"regen_sum_{doc_id}",
-                help="Re-run Map-Reduce summarization from scratch",
+                key=f"sum_refresh_{doc_id}_{job_id_str}",
             ):
-                st.session_state.trigger_full_summary = True
-                st.session_state.force_refresh_summary = True
+                st.rerun()
+    else:
+        if pg_mode and latest_sum_job is not None and latest_sum_job.get("status") in ("failed", "cancelled"):
+            err_text = latest_sum_job.get("error_summary") or f"Last summarization job {latest_sum_job['status']}."
+            if latest_sum_job["status"] == "cancelled":
+                st.info(f"Previous summarization job was cancelled. {err_text}")
+            else:
+                st.warning(f"Previous background summarization attempt failed: {err_text}")
 
-    # Run Map-Reduce Pipeline if triggered
-    should_run_summary = bool(st.session_state.get("trigger_full_summary", False))
-    st.session_state.trigger_full_summary = False
-    if should_run_summary:
-        force_refresh = bool(st.session_state.get("force_refresh_summary", False))
+        # Action bar (disabled/superseded cleanly while an active PostgreSQL job runs)
+        act_c1, act_c2 = st.columns([2.2, 1.4], vertical_alignment="center")
+        with act_c1:
+            if is_reduce_failed or is_mapping_done:
+                tot_b = cached.get("total_batches", 0)
+                btn_label = (
+                    f"Retry Final Reduction ({tot_b}/{tot_b} batches saved)"
+                    if is_reduce_failed
+                    else f"Run Final Reduction ({tot_b}/{tot_b} batches saved)"
+                )
+                if st.button(
+                    btn_label,
+                    type="primary",
+                    icon=":material/replay:",
+                    width="stretch",
+                    key=f"retry_reduce_sum_{doc_id}",
+                    help="All Map batches are saved. Run only the hierarchical reduction stage.",
+                ):
+                    st.session_state.trigger_full_summary = True
+                    st.session_state.force_refresh_summary = False
+                    if pg_mode:
+                        st.rerun()
+            elif is_partial:
+                done_b = cached.get("completed_batches", 0)
+                tot_b = cached.get("total_batches", 0)
+                if st.button(
+                    f"Resume Summarization ({done_b}/{tot_b} batches)",
+                    type="primary",
+                    icon=":material/play_arrow:",
+                    width="stretch",
+                    key=f"resume_sum_{doc_id}",
+                ):
+                    st.session_state.trigger_full_summary = True
+                    st.session_state.force_refresh_summary = False
+                    if pg_mode:
+                        st.rerun()
+            elif not is_completed:
+                if pg_mode and latest_sum_job is not None and latest_sum_job.get("status") in ("failed", "cancelled"):
+                    if st.button(
+                        "Retry Background Summary",
+                        type="primary",
+                        icon=":material/replay:",
+                        width="stretch",
+                        key=f"sum_retry_{doc_id}_{latest_sum_job['job_id']}",
+                    ):
+                        try:
+                            retry_job(latest_sum_job["job_id"])
+                            st.toast("Re-queued background summarization job.", icon=":material/schedule:")
+                            st.rerun()
+                        except InvalidJobStateError as exc:
+                            st.warning(str(exc))
+                        except OwnershipViolationError:
+                            invalidate_documents_cache()
+                            st.toast("This document or job is no longer available.", icon=":material/info:")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(log_and_format_error("summary job retry", exc))
+                elif st.button(
+                    "Summarize Entire Document",
+                    type="primary",
+                    icon=":material/summarize:",
+                    width="stretch",
+                    key=f"start_sum_{doc_id}",
+                ):
+                    st.session_state.trigger_full_summary = True
+                    st.session_state.force_refresh_summary = False
+                    if pg_mode:
+                        st.rerun()
+            else:
+                st.caption(
+                    f"Cached summary ready ({cached.get('summarized_pages_count', covered_count)}/{actual_total} pages across {cached.get('total_batches', 0)} batches)."
+                )
+
+        with act_c2:
+            if is_completed or is_partial or is_reduce_failed or is_mapping_done:
+                if st.button(
+                    "Regenerate",
+                    type="secondary",
+                    icon=":material/refresh:",
+                    width="stretch",
+                    key=f"regen_sum_{doc_id}",
+                    help="Re-run Map-Reduce summarization from scratch",
+                ):
+                    st.session_state.trigger_full_summary = True
+                    st.session_state.force_refresh_summary = True
+                    if pg_mode:
+                        st.rerun()
+
+    # Local synchronous execution path (unchanged in local mode)
+    if (not pg_mode) and (should_run_summary or bool(st.session_state.get("trigger_full_summary", False))):
+        st.session_state.trigger_full_summary = False
+        force_refresh = force_refresh_requested or bool(st.session_state.get("force_refresh_summary", False))
         st.session_state.force_refresh_summary = False
         progress_bar = st.progress(0.0)
         status_slot = st.empty()
@@ -752,18 +884,29 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
                 """
             )
         with hdr_sum:
+            pg_header_active = get_active_job_for_document(doc_id, "summarize") if is_postgres_mode() else None
+            sum_hdr_label = (
+                "Summary In Progress"
+                if pg_header_active is not None
+                else "Summarize Entire Document"
+            )
             if st.button(
-                "Summarize Entire Document",
+                sum_hdr_label,
                 type="primary",
                 icon=":material/summarize:",
                 width="stretch",
                 key=f"ws_summarize_entire_doc_{doc_id}",
-                help="Run hierarchical Map-Reduce summarization across all extracted pages",
+                help=(
+                    "View active background summarization progress"
+                    if pg_header_active is not None
+                    else "Run hierarchical Map-Reduce summarization across all extracted pages"
+                ),
             ):
                 st.session_state.workspace_right_tab = "summary"
                 st.session_state[f"ws_mode_seg_{doc_id}"] = "Full Summary"
-                st.session_state.trigger_full_summary = True
-                st.session_state.force_refresh_summary = False
+                if pg_header_active is None:
+                    st.session_state.trigger_full_summary = True
+                    st.session_state.force_refresh_summary = False
                 st.rerun()
         with hdr_new:
             if st.button(
@@ -1046,6 +1189,7 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
 def render_workspace(documents: list[dict[str, Any]]) -> None:
     """Render the two-column Document Workspace."""
     if not documents:
+        reconcile_workspace_state([])
         render_empty_state(
             "file-text",
             "No PDF selected",
@@ -1065,12 +1209,9 @@ def render_workspace(documents: list[dict[str, Any]]) -> None:
         return
 
     docs_by_id = {d["document_id"]: d for d in documents}
-    selected_id = st.session_state.get("selected_document_id")
-    if selected_id not in docs_by_id:
-        selected_id = documents[0]["document_id"]
-        st.session_state.selected_document_id = selected_id
-
-    active_doc = docs_by_id[selected_id]
+    active_doc = reconcile_workspace_state(documents)
+    assert active_doc is not None
+    selected_id = active_doc["document_id"]
 
     # Top Workspace Switcher Bar (wraps cleanly on smaller screens)
     with st.container(key="ws_top_bar"):

@@ -227,7 +227,15 @@ def reset_user_session_state() -> None:
         "history_search_box",
         "docs_search_query",
         "docs_filter_input",
+        "docs_refresh_status",
+        "docs_open_jobs",
+        "jobs_status_filter",
+        "jobs_type_filter",
+        "jobs_refresh_btn",
+        "dash_jobs_refresh",
+        "dash_open_jobs",
         "new_chat_notice",
+        "upload_queued_notice",
         "pending_delete_doc_id",
         "workspace_right_tab",
         "workspace_layout_mode",
@@ -237,6 +245,8 @@ def reset_user_session_state() -> None:
         "provider_live_status",
         "dashboard_pdf_uploader",
         "dashboard_pdf_uploader_process_btn",
+        "documents_page_uploader",
+        "documents_page_uploader_process_btn",
         "dash_view_all_docs",
         "sidebar_new_chat",
         "sidebar_active_nav",
@@ -275,6 +285,11 @@ def reset_user_session_state() -> None:
         "resume_sum_",
         "start_sum_",
         "regen_sum_",
+        "sum_cancel_",
+        "sum_retry_",
+        "sum_refresh_",
+        "job_",
+        "jobs_",
         "recent_conv_",
         "hist_",
         "dash_",
@@ -601,6 +616,11 @@ def delete_conversation(
     user_id: uuid.UUID | str | None = None,
 ) -> bool:
     """Delete a single conversation by ID."""
+    convs = st.session_state.get("conversations")
+    if not isinstance(convs, dict):
+        convs = {}
+        st.session_state.conversations = convs
+
     if is_postgres_mode():
         uid = _resolve_active_pg_user_id(user_id)
         canonical_conv_id = _normalize_pg_uuid(conv_id)
@@ -611,19 +631,19 @@ def delete_conversation(
             deleted = delete_conversation_for_user(session, canonical_conv_id, uid)
 
         if deleted:
-            st.session_state.conversations.pop(canonical_conv_id, None)
+            convs.pop(canonical_conv_id, None)
             _clear_conversation_widget_keys(canonical_conv_id)
             active_cid = st.session_state.get("active_conversation_id")
             if active_cid == canonical_conv_id or _normalize_pg_uuid(active_cid) == canonical_conv_id:
                 st.session_state.active_conversation_id = None
         return deleted
 
-    if conv_id in st.session_state.conversations:
-        del st.session_state.conversations[conv_id]
+    if conv_id in convs:
+        del convs[conv_id]
         _clear_conversation_widget_keys(conv_id)
-        if st.session_state.active_conversation_id == conv_id:
+        if st.session_state.get("active_conversation_id") == conv_id:
             st.session_state.active_conversation_id = None
-        _save_persisted_conversations(st.session_state.conversations)
+        _save_persisted_conversations(convs)
         return True
     return False
 
@@ -633,6 +653,11 @@ def delete_conversations_for_document(
     user_id: uuid.UUID | str | None = None,
 ) -> int:
     """Remove conversations tied to a deleted document."""
+    convs = st.session_state.get("conversations")
+    if not isinstance(convs, dict):
+        convs = {}
+        st.session_state.conversations = convs
+
     if is_postgres_mode():
         uid = _resolve_active_pg_user_id(user_id)
         normalized_doc = _normalize_pg_uuid(doc_id)
@@ -644,35 +669,151 @@ def delete_conversations_for_document(
 
         to_remove = [
             cid
-            for cid, conv in st.session_state.conversations.items()
+            for cid, conv in convs.items()
             if _normalize_pg_uuid(conv.get("document_id")) == normalized_doc
             or conv.get("document_id") == doc_id
         ]
         for cid in to_remove:
-            del st.session_state.conversations[cid]
+            del convs[cid]
             _clear_conversation_widget_keys(cid)
         active_cid = st.session_state.get("active_conversation_id")
         if active_cid in to_remove or _normalize_pg_uuid(active_cid) in to_remove:
             st.session_state.active_conversation_id = None
         st.session_state.pop(f"workspace_conv_switcher_{normalized_doc}", None)
         st.session_state.pop(f"ws_mode_seg_{normalized_doc}", None)
+        clear_document_workspace_state(normalized_doc)
         return deleted_count
 
     to_remove = [
         cid
-        for cid, conv in st.session_state.conversations.items()
+        for cid, conv in convs.items()
         if conv.get("document_id") == doc_id
     ]
     for cid in to_remove:
-        del st.session_state.conversations[cid]
+        del convs[cid]
         _clear_conversation_widget_keys(cid)
-    if st.session_state.active_conversation_id in to_remove:
+    if st.session_state.get("active_conversation_id") in to_remove:
         st.session_state.active_conversation_id = None
     st.session_state.pop(f"workspace_conv_switcher_{doc_id}", None)
     st.session_state.pop(f"ws_mode_seg_{doc_id}", None)
+    clear_document_workspace_state(doc_id)
     if to_remove:
-        _save_persisted_conversations(st.session_state.conversations)
+        _save_persisted_conversations(convs)
     return len(to_remove)
+
+
+def clear_document_workspace_state(doc_id: str | None) -> None:
+    """Remove per-document viewer, summary, switcher, and selection state safely."""
+    if not doc_id:
+        return
+    candidates = {str(doc_id)}
+    norm = _normalize_pg_uuid(doc_id)
+    if norm:
+        candidates.add(norm)
+
+    viewer_pages = st.session_state.get("viewer_page")
+    if isinstance(viewer_pages, dict):
+        for cand in candidates:
+            viewer_pages.pop(cand, None)
+
+    exact_keys: set[str] = set()
+    prefix_keys: tuple[str, ...] = tuple(
+        prefix
+        for cand in candidates
+        for prefix in (
+            f"sum_cancel_{cand}_",
+            f"sum_retry_{cand}_",
+            f"sum_refresh_{cand}_",
+            f"ws_summarize_entire_doc_{cand}",
+        )
+    )
+    for cand in candidates:
+        exact_keys.update(
+            {
+                f"pdf_page_num_{cand}",
+                f"pdf_prev_{cand}",
+                f"pdf_next_{cand}",
+                f"pdf_zout_{cand}",
+                f"pdf_zin_{cand}",
+                f"pdf_view_mode_{cand}",
+                f"workspace_conv_switcher_{cand}",
+                f"ws_mode_seg_{cand}",
+                f"start_sum_{cand}",
+                f"regen_sum_{cand}",
+                f"resume_sum_{cand}",
+                f"retry_reduce_sum_{cand}",
+            }
+        )
+
+    for key in list(st.session_state.keys()):
+        if isinstance(key, str) and (key in exact_keys or (prefix_keys and key.startswith(prefix_keys))):
+            st.session_state.pop(key, None)
+
+    sel_id = st.session_state.get("selected_document_id")
+    if sel_id in candidates or _normalize_pg_uuid(sel_id) in candidates:
+        st.session_state.selected_document_id = None
+        clear_transient_workspace_actions()
+        st.session_state.pop("workspace_right_tab", None)
+        st.session_state.pop("_sync_right_mode_doc", None)
+
+    if st.session_state.get("workspace_doc_switcher") in candidates:
+        st.session_state.pop("workspace_doc_switcher", None)
+
+    pending_del = st.session_state.get("pending_delete_doc_id")
+    if pending_del in candidates or _normalize_pg_uuid(pending_del) in candidates:
+        st.session_state.pending_delete_doc_id = None
+
+
+def reconcile_workspace_state(documents: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """
+    Reconcile Workspace selection, active conversation, and cached state after
+    document deletion, background status changes, or page refresh.
+    """
+    if not documents:
+        prev_sel = st.session_state.get("selected_document_id")
+        if prev_sel:
+            clear_document_workspace_state(prev_sel)
+        st.session_state.selected_document_id = None
+        st.session_state.active_conversation_id = None
+        st.session_state.pop("workspace_doc_switcher", None)
+        clear_transient_workspace_actions()
+        return None
+
+    docs_by_id = {d["document_id"]: d for d in documents}
+    prev_sel = st.session_state.get("selected_document_id")
+    selected_id = prev_sel
+
+    if selected_id not in docs_by_id:
+        if prev_sel:
+            clear_document_workspace_state(prev_sel)
+            if is_postgres_mode():
+                uid = _resolve_active_pg_user_id()
+                st.session_state.conversations = _load_user_conversations_from_db(uid)
+                st.session_state["_conversations_owner_id"] = str(uid)
+        clear_transient_workspace_actions()
+        selected_id = documents[0]["document_id"]
+        st.session_state.selected_document_id = selected_id
+        st.session_state.pop("workspace_doc_switcher", None)
+
+    convs = st.session_state.get("conversations")
+    if not isinstance(convs, dict):
+        convs = {}
+        st.session_state.conversations = convs
+
+    active_cid = st.session_state.get("active_conversation_id")
+    active_conv = convs.get(active_cid) if active_cid else None
+    if active_conv is None or active_conv.get("document_id") != selected_id:
+        matching = [
+            conv
+            for conv in get_conversations_sorted()
+            if conv.get("document_id") == selected_id
+        ]
+        st.session_state.active_conversation_id = matching[0]["id"] if matching else None
+        st.session_state["_sync_conv_switcher"] = True
+        if prev_sel != selected_id or active_cid != st.session_state.active_conversation_id:
+            clear_transient_workspace_actions()
+
+    return docs_by_id[selected_id]
 
 
 def clear_all_conversations(user_id: uuid.UUID | str | None = None) -> None:

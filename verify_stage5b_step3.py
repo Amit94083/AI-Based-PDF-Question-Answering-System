@@ -112,18 +112,35 @@ def _fake_process_pdf(pdf_path: str, output_folder: str, progress_callback=None)
     }
 
 
-def _fake_build_vector_database(text: str, storage_dir: str) -> dict[str, Any]:
-    out = Path(storage_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "index.faiss").write_bytes(b"FAKE_FAISS_INDEX")
-    (out / "chunks.json").write_text(
-        json.dumps(
-            [{"chunk_id": 0, "page": 1, "text": text.strip()}],
-            ensure_ascii=False,
-        ),
+def _write_valid_legacy_vector_pair(
+    out_dir: Path,
+    chunks: list[dict[str, Any]],
+    dim: int = 4,
+) -> None:
+    import faiss
+    import numpy as np
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    vecs = np.zeros((len(chunks), dim), dtype=np.float32)
+    for i in range(len(chunks)):
+        vecs[i, i % dim] = 1.0
+    idx = faiss.IndexFlatIP(dim)
+    idx.add(vecs)
+    faiss.write_index(idx, str(out_dir / "index.faiss"))
+    (out_dir / "chunks.json").write_text(
+        json.dumps(chunks, ensure_ascii=False),
         encoding="utf-8",
     )
-    return {"total_chunks": 1, "vector_dimensions": 384}
+
+
+def _fake_build_vector_database(text: str, storage_dir: str) -> dict[str, Any]:
+    out = Path(storage_dir)
+    _write_valid_legacy_vector_pair(
+        out,
+        [{"chunk_id": 0, "page": 1, "text": text.strip()}],
+        dim=4,
+    )
+    return {"total_chunks": 1, "vector_dimensions": 4}
 
 
 @contextmanager
@@ -1058,14 +1075,12 @@ class Stage5BStep3RegressionTests(unittest.TestCase):
                 self.assertEqual(stats["vdb_status"], "Active")
                 self.assertEqual(stats["total_vectors"], 1)
 
-                # Spoofed document_id + real storage_dir must NOT be treated as verified
+                # Spoofed document_id + real storage_dir must raise OwnershipViolationError
                 spoofed = dict(alice_doc)
                 spoofed["document_id"] = uuid.uuid4().hex
                 spoofed["storage_dir"] = str(alice_dir)
-                degraded = services.get_dashboard_stats([spoofed], {})
-                self.assertFalse(degraded["vdb_healthy"])
-                self.assertEqual(degraded["vdb_status"], "Degraded")
-                self.assertEqual(degraded["total_vectors"], 0)
+                with self.assertRaises(repo.OwnershipViolationError):
+                    services.get_dashboard_stats([spoofed], {})
 
                 size_str = services.format_file_size(alice_pdf, document_id=alice_doc_id)
                 self.assertRegex(size_str, r"\d+(\.\d+)?\s+(B|KB|MB)")
@@ -1089,9 +1104,11 @@ class Stage5BStep3RegressionTests(unittest.TestCase):
                 local_pdf = docs_dir / "local_doc.pdf"
                 local_pdf.write_bytes(self.pdf_bytes)
                 local_storage = data_dir / uuid.uuid4().hex
-                local_storage.mkdir(parents=True, exist_ok=True)
-                (local_storage / "index.faiss").write_bytes(b"IDX")
-                (local_storage / "chunks.json").write_text("[]", encoding="utf-8")
+                _write_valid_legacy_vector_pair(
+                    local_storage,
+                    [{"page": 1, "text": f"Local vector chunk {i}."} for i in range(3)],
+                    dim=4,
+                )
                 self.assertRegex(services.format_file_size(local_pdf), r"\d+(\.\d+)?\s+(B|KB|MB)")
                 local_stats = services.get_dashboard_stats(
                     [

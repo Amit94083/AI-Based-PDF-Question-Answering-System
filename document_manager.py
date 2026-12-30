@@ -390,30 +390,138 @@ def validate_uploaded_pdf(
     return safe_filename, file_bytes, total_pages
 
 
-def _atomic_write_bytes(dest_path: Path, data: bytes) -> None:
-    """Write bytes to a temp file in `dest_path.parent` and atomically replace."""
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
+def _fsync_directory(dir_path: Path) -> None:
+    """Flush directory entry updates on platforms supporting directory fsync (POSIX)."""
+    if os.name == "nt":
+        return
+    open_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = -1
+    try:
+        dir_fd = os.open(str(dir_path), open_flags)
+        os.fsync(dir_fd)
+    except OSError as exc:
+        logger.debug("Directory fsync skipped for %s (%s).", dir_path.name, type(exc).__name__)
+    finally:
+        if dir_fd >= 0:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
+def atomic_write_bytes(
+    dest_path: str | Path,
+    data: bytes | bytearray | memoryview,
+    *,
+    allowed_dir: str | Path,
+    require_prefix: str | None = None,
+    create_dir: bool = True,
+) -> Path:
+    """
+    Atomically write `data` to `dest_path` strictly inside `allowed_dir`:
+    - Validates managed-path containment and symlink/junction absence upfront.
+    - Writes to a unique temporary file in the same parent directory.
+    - Flushes and fsyncs the temporary file before publication.
+    - Revalidates containment/link-safety immediately prior to `os.replace()`.
+    - Fsyncs parent directory after publication where supported.
+    - Cleans up temporary files on failure without altering any existing valid target.
+    """
+    if allowed_dir is None or not str(allowed_dir).strip() or "\x00" in str(allowed_dir):
+        raise PDFValidationError("Approved managed base directory is required for atomic writes.")
+
+    allowed_path = Path(os.path.abspath(str(allowed_dir)))
+    safe_dest = resolve_managed_path(
+        dest_path,
+        allowed_path,
+        require_prefix=require_prefix,
+    )
+    parent_dir = safe_dest.parent
+
+    if create_dir:
+        parent_dir.mkdir(parents=True, exist_ok=True)
+    elif not parent_dir.exists():
+        raise FileNotFoundError(f"Destination directory does not exist: {parent_dir.name}")
+
+    if not parent_dir.is_dir() or _has_symlink_component(parent_dir, allowed_path):
+        raise PDFValidationError(
+            "Destination directory is not a valid link-free directory within managed storage."
+        )
+    if _is_link_or_junction(safe_dest) or (safe_dest.exists() and safe_dest.is_dir()):
+        raise PDFValidationError("Destination path cannot be a directory, symbolic link, or junction.")
+
+    payload = bytes(data)
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             mode="wb",
-            dir=str(dest_path.parent),
-            prefix=f".{dest_path.stem}.",
-            suffix=".tmp",
+            dir=str(parent_dir),
+            prefix=f".{safe_dest.stem}.",
+            suffix=f".{uuid.uuid4().hex[:8]}.tmp",
             delete=False,
         ) as tmp_file:
             tmp_path = Path(tmp_file.name)
-            tmp_file.write(data)
+            tmp_file.write(payload)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
-        os.replace(tmp_path, dest_path)
+
+        # Revalidate immediately before publication to guard against TOCTOU link swaps
+        safe_dest = resolve_managed_path(
+            safe_dest,
+            allowed_path,
+            require_prefix=require_prefix,
+        )
+        if _is_link_or_junction(tmp_path):
+            raise PDFValidationError("Temporary write target cannot be a symbolic link or junction.")
+        if _is_link_or_junction(safe_dest) or (safe_dest.exists() and safe_dest.is_dir()):
+            raise PDFValidationError("Destination path cannot be a directory, symbolic link, or junction.")
+
+        os.replace(tmp_path, safe_dest)
+        _fsync_directory(parent_dir)
+        return safe_dest
     except Exception:
-        if tmp_path is not None and tmp_path.exists():
+        if tmp_path is not None and (tmp_path.exists() or _is_link_or_junction(tmp_path)):
             try:
-                tmp_path.unlink()
+                tmp_path.unlink(missing_ok=True)
             except OSError:
                 pass
         raise
+
+
+def atomic_write_text(
+    dest_path: str | Path,
+    text: str,
+    *,
+    allowed_dir: str | Path,
+    require_prefix: str | None = None,
+    create_dir: bool = True,
+    encoding: str = "utf-8",
+) -> Path:
+    """Atomically write UTF-8 text strictly inside `allowed_dir`."""
+    return atomic_write_bytes(
+        dest_path,
+        text.encode(encoding),
+        allowed_dir=allowed_dir,
+        require_prefix=require_prefix,
+        create_dir=create_dir,
+    )
+
+
+def _atomic_write_bytes(
+    dest_path: Path,
+    data: bytes,
+    *,
+    allowed_dir: Path | None = None,
+    require_prefix: str | None = None,
+) -> None:
+    """Internal backward-compatible wrapper delegating to `atomic_write_bytes`."""
+    base_dir = allowed_dir if allowed_dir is not None else dest_path.parent
+    atomic_write_bytes(
+        dest_path,
+        data,
+        allowed_dir=base_dir,
+        require_prefix=require_prefix,
+        create_dir=True,
+    )
 
 
 def get_tenant_root_dir(tenant_user_id: uuid.UUID | str) -> Path:
@@ -483,7 +591,13 @@ def save_uploaded_pdf(
             require_prefix=f"{doc_hex}_",
         )
 
-    _atomic_write_bytes(pdf_path, file_bytes)
+    atomic_write_bytes(
+        pdf_path,
+        file_bytes,
+        allowed_dir=doc_dir if tenant_user_id is not None else DOCUMENTS_FOLDER,
+        require_prefix=f"{doc_hex}_",
+        create_dir=True,
+    )
 
     return {
         "document_id": doc_hex,
@@ -573,9 +687,12 @@ def process_document(
             storage_dir,
             require_prefix="metadata.json",
         )
-        _atomic_write_bytes(
+        atomic_write_bytes(
             metadata_path,
             json.dumps(metadata, ensure_ascii=False, indent=4).encode("utf-8"),
+            allowed_dir=tenant_root if tenant_user_id is not None else DOCUMENT_DATA_FOLDER,
+            require_prefix="metadata.json",
+            create_dir=True,
         )
 
         logger.info(
@@ -795,5 +912,11 @@ def delete_tenant_document_files(
         require_prefix=doc_hex,
     )
     if removed:
+        try:
+            import vector_database
+
+            vector_database.invalidate_vector_database_cache()
+        except Exception:
+            pass
         logger.info("Deleted tenant document directory %s cleanly.", doc_hex)
     return removed

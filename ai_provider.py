@@ -21,6 +21,12 @@ from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
 from app_logging import get_logger, sanitize_error_message
+from processing_cancellation import (
+    CancellationSignal,
+    ProcessingCancelledError,
+    check_cancellation,
+    wait_with_cancellation,
+)
 
 load_dotenv()
 
@@ -201,17 +207,22 @@ def run_with_retry(
     base_delay: float = DEFAULT_BASE_DELAY_SECONDS,
     max_delay: float = DEFAULT_MAX_DELAY_SECONDS,
     operation: str = "AI provider request",
+    cancellation_signal: CancellationSignal = None,
 ) -> T:
     """
     Execute `func` with bounded exponential backoff on transient failures,
-    honoring Retry-After headers and failing immediately on permanent errors.
+    honoring Retry-After headers, failing immediately on permanent errors,
+    and respecting cooperative cancellation signals without wrapping them.
     """
     attempts = max(1, int(max_attempts))
     last_error: Exception | None = None
 
     for attempt in range(1, attempts + 1):
+        check_cancellation(cancellation_signal)
         try:
             return func()
+        except ProcessingCancelledError:
+            raise
         except Exception as exc:
             last_error = exc
             if not is_retryable_error(exc):
@@ -242,7 +253,7 @@ def run_with_retry(
                 wait_seconds,
             )
             if wait_seconds > 0:
-                time.sleep(wait_seconds)
+                wait_with_cancellation(wait_seconds, cancellation_signal)
 
     summary = sanitize_error_message(last_error)
     logger.error("%s failed after %d attempt(s): %s", operation, attempts, summary)
@@ -287,12 +298,17 @@ def is_openrouter_configured() -> bool:
     return bool((OPENROUTER_API_KEY or "").strip() and (OPENROUTER_MODEL or "").strip())
 
 
-def generate_with_gemini(prompt: str) -> str:
+def generate_with_gemini(
+    prompt: str,
+    cancellation_signal: CancellationSignal = None,
+) -> str:
     """Generate text via primary Gemini model with explicit timeout and bounded retries."""
+    check_cancellation(cancellation_signal)
     if not (GEMINI_API_KEY or "").strip():
         raise PermanentProviderError("Gemini API key is missing!")
 
     def _call() -> str:
+        check_cancellation(cancellation_signal)
         client = get_gemini_client(
             api_key=GEMINI_API_KEY,
             timeout_ms=GEMINI_QA_TIMEOUT_MS,
@@ -310,11 +326,16 @@ def generate_with_gemini(prompt: str) -> str:
         _call,
         max_attempts=DEFAULT_MAX_RETRIES,
         operation="Gemini generate_content",
+        cancellation_signal=cancellation_signal,
     )
 
 
-def generate_with_openrouter(prompt: str) -> str:
+def generate_with_openrouter(
+    prompt: str,
+    cancellation_signal: CancellationSignal = None,
+) -> str:
     """Generate text via OpenRouter only when both key and vetted model are configured."""
+    check_cancellation(cancellation_signal)
     api_key = (OPENROUTER_API_KEY or "").strip()
     model_name = (OPENROUTER_MODEL or "").strip()
 
@@ -341,6 +362,7 @@ def generate_with_openrouter(prompt: str) -> str:
     }
 
     def _call() -> str:
+        check_cancellation(cancellation_signal)
         response = requests.post(
             url,
             headers=headers,
@@ -359,21 +381,37 @@ def generate_with_openrouter(prompt: str) -> str:
         _call,
         max_attempts=DEFAULT_MAX_RETRIES,
         operation="OpenRouter chat completion",
+        cancellation_signal=cancellation_signal,
     )
 
 
-def generate_answer(prompt: str) -> tuple[str, str]:
+def generate_answer(
+    prompt: str,
+    cancellation_signal: CancellationSignal = None,
+) -> tuple[str, str]:
     """Try Gemini first, then configured OpenRouter fallback without leaking secrets."""
+    check_cancellation(cancellation_signal)
     try:
-        answer = generate_with_gemini(prompt)
+        answer = generate_with_gemini(
+            prompt,
+            cancellation_signal=cancellation_signal,
+        )
         return answer, "Gemini"
+    except ProcessingCancelledError:
+        raise
     except Exception as gemini_err:
+        check_cancellation(cancellation_signal)
         gemini_summary = sanitize_error_message(gemini_err)
         logger.warning("Primary Gemini request failed: %s", gemini_summary)
 
         try:
-            answer = generate_with_openrouter(prompt)
+            answer = generate_with_openrouter(
+                prompt,
+                cancellation_signal=cancellation_signal,
+            )
             return answer, "OpenRouter"
+        except ProcessingCancelledError:
+            raise
         except PermanentProviderError as fb_disabled:
             # Preserve sanitized Gemini error context (rate limit / timeout / auth) without
             # exposing false credential tokens when fallback is simply unconfigured.

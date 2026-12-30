@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
-import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,6 +32,12 @@ from ai_provider import (
     sanitize_error_message,
 )
 from app_logging import get_logger
+from processing_cancellation import (
+    CancellationSignal,
+    ProcessingCancelledError,
+    check_cancellation,
+    wait_with_cancellation,
+)
 
 logger = get_logger("document_summarizer")
 
@@ -565,15 +571,23 @@ def _validate_llm_text(text: Any, min_words: int = 5) -> str:
 def _call_llm_with_retry(
     prompt: str,
     max_retries: int = DEFAULT_MAX_RETRIES,
+    *,
+    cancellation_signal: CancellationSignal = None,
 ) -> tuple[str, str]:
-    """Call ai_provider.generate_answer with output validation and bounded retry."""
+    """Call ai_provider.generate_answer with output validation, bounded retry, and cancellation."""
     last_error: Exception | None = None
     attempts = max(1, int(max_retries))
     for attempt in range(1, attempts + 1):
+        check_cancellation(cancellation_signal)
         try:
-            raw_text, provider = generate_answer(prompt)
+            raw_text, provider = generate_answer(
+                prompt,
+                cancellation_signal=cancellation_signal,
+            )
             validated = _validate_llm_text(raw_text, min_words=5)
             return validated, provider
+        except ProcessingCancelledError:
+            raise
         except (PermanentProviderError, ProviderRetryExhaustedError) as exc:
             safe_msg = sanitize_error_message(exc)
             logger.error("LLM generation failed permanently or exhausted retries: %s", safe_msg)
@@ -593,7 +607,7 @@ def _call_llm_with_retry(
             retry_after = extract_retry_after_seconds(exc, max_delay=12.0)
             exp_backoff = min(12.0, 2.0 ** attempt)
             wait_seconds = max(exp_backoff, retry_after) if retry_after is not None else exp_backoff
-            time.sleep(min(12.0, wait_seconds))
+            wait_with_cancellation(min(12.0, wait_seconds), cancellation_signal)
     safe_final = sanitize_error_message(last_error)
     logger.error("LLM generation failed after %d attempts: %s", attempts, safe_final)
     raise RuntimeError(f"LLM generation failed after {attempts} attempts: {safe_final}")
@@ -624,8 +638,11 @@ def _condense_oversized_item(
     item: dict[str, Any],
     per_item_limit: int,
     document_name: str,
+    *,
+    cancellation_signal: CancellationSignal = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Compress an unusually large individual batch/intermediate summary while preserving page references."""
+    check_cancellation(cancellation_signal)
     words = item["summary"].split()
     if len(words) <= per_item_limit:
         return item, None
@@ -636,6 +653,7 @@ def _condense_oversized_item(
     last_provider: str | None = None
 
     for start in range(0, len(words), sub_limit):
+        check_cancellation(cancellation_signal)
         chunk_text = " ".join(words[start : start + sub_limit])
         part_target = max(200, target_words // max(1, (len(words) + sub_limit - 1) // sub_limit))
         prompt = _build_condense_prompt(
@@ -645,12 +663,16 @@ def _condense_oversized_item(
             target_words=part_target,
             document_name=document_name,
         )
-        condensed, provider = _call_llm_with_retry(prompt)
+        condensed, provider = _call_llm_with_retry(
+            prompt,
+            cancellation_signal=cancellation_signal,
+        )
         last_provider = provider
         sub_summaries.append(condensed.strip())
 
     combined = "\n\n".join(sub_summaries)
     if len(combined.split()) > per_item_limit:
+        check_cancellation(cancellation_signal)
         prompt = _build_condense_prompt(
             combined,
             page_start=item["page_start"],
@@ -658,7 +680,10 @@ def _condense_oversized_item(
             target_words=target_words,
             document_name=document_name,
         )
-        combined, provider = _call_llm_with_retry(prompt)
+        combined, provider = _call_llm_with_retry(
+            prompt,
+            cancellation_signal=cancellation_signal,
+        )
         last_provider = provider
 
     if len(combined.split()) > per_item_limit:
@@ -741,6 +766,8 @@ def _reduce_hierarchically(
     max_reduce_words: int = DEFAULT_MAX_REDUCE_WORDS,
     max_final_words: int = DEFAULT_MAX_FINAL_SUMMARY_WORDS,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    *,
+    cancellation_signal: CancellationSignal = None,
 ) -> tuple[str, str | None, int]:
     """
     Combine batch summaries into the final structured summary using progressive,
@@ -750,6 +777,8 @@ def _reduce_hierarchically(
     """
     if max_reduce_words <= 0:
         raise ValueError("max_reduce_words must be positive.")
+
+    check_cancellation(cancellation_signal)
 
     current_items = [
         {
@@ -768,6 +797,7 @@ def _reduce_hierarchically(
     # First ensure no individual batch summary already exceeds safe per-item limits
     normalized_items: list[dict[str, Any]] = []
     for item in current_items:
+        check_cancellation(cancellation_signal)
         if len(item["summary"].split()) > per_item_limit:
             if progress_callback:
                 progress_callback(
@@ -783,7 +813,12 @@ def _reduce_hierarchically(
                         "total_pages": document_info["actual_total_pages"],
                     }
                 )
-            condensed_item, prov = _condense_oversized_item(item, per_item_limit, doc_name)
+            condensed_item, prov = _condense_oversized_item(
+                item,
+                per_item_limit,
+                doc_name,
+                cancellation_signal=cancellation_signal,
+            )
             if prov:
                 last_provider = prov
             normalized_items.append(condensed_item)
@@ -792,6 +827,7 @@ def _reduce_hierarchically(
     current_items = normalized_items
 
     while sum(len(item["summary"].split()) for item in current_items) > max_reduce_words:
+        check_cancellation(cancellation_signal)
         if reduce_levels >= MAX_REDUCE_LEVELS:
             remaining_words = sum(len(item["summary"].split()) for item in current_items)
             raise RuntimeError(
@@ -807,6 +843,7 @@ def _reduce_hierarchically(
                 current_items[0],
                 per_item_limit=max(400, int(max_reduce_words * 0.8)),
                 document_name=doc_name,
+                cancellation_signal=cancellation_signal,
             )
             if prov:
                 last_provider = prov
@@ -820,6 +857,7 @@ def _reduce_hierarchically(
 
             next_items: list[dict[str, Any]] = []
             for g_idx, group in enumerate(groups, start=1):
+                check_cancellation(cancellation_signal)
                 group_in_words = sum(len(x["summary"].split()) for x in group)
                 group_target = max(
                     180,
@@ -857,7 +895,10 @@ def _reduce_hierarchically(
                     document_name=doc_name,
                     target_words=group_target,
                 )
-                merged_text, provider = _call_llm_with_retry(prompt)
+                merged_text, provider = _call_llm_with_retry(
+                    prompt,
+                    cancellation_signal=cancellation_signal,
+                )
                 last_provider = provider
 
                 p_start = min(x["page_start"] for x in group)
@@ -874,6 +915,7 @@ def _reduce_hierarchically(
                         },
                         per_item_limit=group_max_allowed,
                         document_name=doc_name,
+                        cancellation_signal=cancellation_signal,
                     )
                     if prov:
                         last_provider = prov
@@ -902,6 +944,8 @@ def _reduce_hierarchically(
             f"Combined summary ({final_input_words} words) still exceeds max_reduce_words ({max_reduce_words})."
         )
 
+    check_cancellation(cancellation_signal)
+
     if progress_callback:
         progress_callback(
             {
@@ -919,7 +963,10 @@ def _reduce_hierarchically(
         document_info,
         max_output_words=max_final_words,
     )
-    final_summary, final_provider = _call_llm_with_retry(final_prompt)
+    final_summary, final_provider = _call_llm_with_retry(
+        final_prompt,
+        cancellation_signal=cancellation_signal,
+    )
 
     if len(final_summary.split()) > max_final_words:
         condensed_final, prov = _condense_oversized_item(
@@ -931,6 +978,7 @@ def _reduce_hierarchically(
             },
             per_item_limit=max_final_words,
             document_name=doc_name,
+            cancellation_signal=cancellation_signal,
         )
         final_summary = condensed_final["summary"]
         if prov:
@@ -961,23 +1009,59 @@ def _build_fingerprint(
 
 
 def load_cached_summary(storage_dir: str | Path) -> dict[str, Any] | None:
-    """Load persisted summary cache (`summary_cache.json`) if present."""
-    cache_path = Path(storage_dir) / SUMMARY_CACHE_FILENAME
+    """Load persisted summary cache (`summary_cache.json`) safely if present."""
+    import document_manager
+
+    storage_abs = Path(os.path.abspath(str(storage_dir)))
+    if not storage_abs.exists() or not storage_abs.is_dir():
+        return None
+    if document_manager._has_symlink_component(storage_abs, storage_abs):
+        raise document_manager.PDFValidationError(
+            "Summary storage directory cannot contain symbolic links or junctions."
+        )
+
+    cache_path = document_manager.resolve_managed_path(
+        storage_abs / SUMMARY_CACHE_FILENAME,
+        storage_abs,
+        require_prefix=SUMMARY_CACHE_FILENAME,
+    )
     if not cache_path.exists():
         return None
     try:
-        with open(cache_path, "r", encoding="utf-8") as file:
-            data = json.load(file)
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
 
-def _save_summary_cache(storage_dir: str | Path, payload: dict[str, Any]) -> None:
-    cache_path = Path(storage_dir) / SUMMARY_CACHE_FILENAME
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(cache_path, "w", encoding="utf-8") as file:
-        json.dump(payload, file, ensure_ascii=False, indent=2)
+def _save_summary_cache(
+    storage_dir: str | Path,
+    payload: dict[str, Any],
+    *,
+    create_dir: bool = True,
+) -> Path:
+    """Atomically write `summary_cache.json` inside validated `storage_dir`."""
+    import document_manager
+
+    storage_abs = Path(os.path.abspath(str(storage_dir)))
+    if create_dir:
+        storage_abs.mkdir(parents=True, exist_ok=True)
+    elif not storage_abs.exists() or not storage_abs.is_dir():
+        raise FileNotFoundError(f"Summary storage directory not found: {storage_abs.name}")
+
+    cache_path = document_manager.resolve_managed_path(
+        storage_abs / SUMMARY_CACHE_FILENAME,
+        storage_abs,
+        require_prefix=SUMMARY_CACHE_FILENAME,
+    )
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+    return document_manager.atomic_write_text(
+        cache_path,
+        serialized,
+        allowed_dir=storage_abs,
+        require_prefix=SUMMARY_CACHE_FILENAME,
+        create_dir=create_dir,
+    )
 
 
 def summarize_document(
@@ -989,12 +1073,27 @@ def summarize_document(
     batch_delay: float = DEFAULT_BATCH_DELAY_SECONDS,
     force_refresh: bool = False,
     progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    *,
+    cancellation_signal: CancellationSignal = None,
+    lease_check: Callable[[], None] | None = None,
+    create_dir: bool = True,
 ) -> dict[str, Any]:
     """
     Execute hierarchical Map-Reduce full-document summarization with persistent
-    caching and per-batch checkpoint resumability.
+    atomic caching, cooperative cancellation, lease fencing, and per-batch resumability.
     """
-    storage_path = Path(storage_dir)
+    import document_manager
+
+    check_cancellation(cancellation_signal)
+
+    storage_path = Path(os.path.abspath(str(storage_dir)))
+    if document_manager._has_symlink_component(storage_path, storage_path):
+        raise document_manager.PDFValidationError(
+            "Summary storage directory cannot contain symbolic links or junctions."
+        )
+    if not create_dir and (not storage_path.exists() or not storage_path.is_dir()):
+        raise FileNotFoundError(f"Document storage directory not found: {storage_path.name}")
+
     doc_info = load_document_pages(storage_path, pdf_path=pdf_path)
 
     if not doc_info["covered_pages"]:
@@ -1002,6 +1101,8 @@ def summarize_document(
             f"No extracted text available across {doc_info['actual_total_pages']} page(s). "
             "Cannot generate a summary."
         )
+
+    check_cancellation(cancellation_signal)
 
     batches = create_summary_batches(
         doc_info["covered_pages"],
@@ -1043,9 +1144,14 @@ def summarize_document(
     batch_records: list[dict[str, Any]] = []
     failed_batches: list[dict[str, Any]] = []
     pages_summarized_set: set[int] = set()
+    checkpoint_payload: dict[str, Any] = {}
 
     total_batches = len(batches)
     for batch in batches:
+        check_cancellation(cancellation_signal)
+        if lease_check is not None:
+            lease_check()
+
         b_idx = batch["batch_index"]
         if b_idx in saved_batches_by_idx:
             rec = saved_batches_by_idx[b_idx]
@@ -1083,7 +1189,10 @@ def summarize_document(
         )
 
         try:
-            batch_summary, provider = _call_llm_with_retry(prompt)
+            batch_summary, provider = _call_llm_with_retry(
+                prompt,
+                cancellation_signal=cancellation_signal,
+            )
             rec = {
                 "batch_index": b_idx,
                 "page_start": batch["page_start"],
@@ -1097,6 +1206,9 @@ def summarize_document(
             }
             batch_records.append(rec)
             pages_summarized_set.update(batch["pages"])
+        except ProcessingCancelledError:
+            # Never overwrite prior valid checkpoints with false failure on cancellation
+            raise
         except Exception as exc:
             logger.exception(
                 "Map batch %s (Pages %s-%s) failed for document %s",
@@ -1126,7 +1238,11 @@ def summarize_document(
                 }
             )
 
-        # Checkpoint after every batch so interrupted runs are resumable
+        # Checkpoint after every batch (fenced by cancellation/lease checks)
+        check_cancellation(cancellation_signal)
+        if lease_check is not None:
+            lease_check()
+
         checkpoint_payload = {
             "document_id": doc_info["document_id"],
             "original_filename": doc_info["original_filename"],
@@ -1148,16 +1264,18 @@ def summarize_document(
             "updated_at": _utc_now_iso(),
             "source_mode": doc_info["source_mode"],
         }
-        _save_summary_cache(storage_path, checkpoint_payload)
+        _save_summary_cache(storage_path, checkpoint_payload, create_dir=create_dir)
 
         if b_idx < total_batches and batch_delay > 0:
-            time.sleep(batch_delay)
+            wait_with_cancellation(batch_delay, cancellation_signal)
 
     # If any batch failed, report explicitly and keep checkpoint resumable instead of pretending completeness
     if failed_batches:
         partial_result = load_cached_summary(storage_path) or checkpoint_payload
         partial_result["from_cache"] = False
         return partial_result
+
+    check_cancellation(cancellation_signal)
 
     # Mapping completed: emit status and ensure all batch summaries are preserved on disk
     if progress_callback:
@@ -1176,19 +1294,26 @@ def summarize_document(
         )
 
     # Stage 2 & 3: Hierarchical Reduce -> Final Comprehensive Summary
-    # Wrap reduction so failures preserve all completed Map batches for zero-cost retry
+    # Wrap reduction so provider failures preserve all completed Map batches, while
+    # cancellation propagates cleanly without recording reduce_failed.
     try:
         final_summary, final_provider, reduce_passes = _reduce_hierarchically(
             batch_records,
             doc_info,
             max_reduce_words=max_reduce_words,
             progress_callback=progress_callback,
+            cancellation_signal=cancellation_signal,
         )
+    except ProcessingCancelledError:
+        raise
     except Exception as exc:
         logger.exception(
             "Hierarchical reduction failed for document %s",
             doc_info["document_id"],
         )
+        check_cancellation(cancellation_signal)
+        if lease_check is not None:
+            lease_check()
         reduce_failed_payload = {
             "document_id": doc_info["document_id"],
             "original_filename": doc_info["original_filename"],
@@ -1211,8 +1336,12 @@ def summarize_document(
             "source_mode": doc_info["source_mode"],
             "from_cache": False,
         }
-        _save_summary_cache(storage_path, reduce_failed_payload)
+        _save_summary_cache(storage_path, reduce_failed_payload, create_dir=create_dir)
         return reduce_failed_payload
+
+    check_cancellation(cancellation_signal)
+    if lease_check is not None:
+        lease_check()
 
     final_payload = {
         "document_id": doc_info["document_id"],
@@ -1236,5 +1365,5 @@ def summarize_document(
         "source_mode": doc_info["source_mode"],
         "from_cache": False,
     }
-    _save_summary_cache(storage_path, final_payload)
+    _save_summary_cache(storage_path, final_payload, create_dir=create_dir)
     return final_payload

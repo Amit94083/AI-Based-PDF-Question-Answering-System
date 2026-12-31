@@ -408,7 +408,7 @@ def list_conversations_for_user(
     stmt = select(Conversation).where(Conversation.user_id == _as_uuid(user_id))
     if document_id is not None:
         stmt = stmt.where(Conversation.document_id == _as_uuid(document_id))
-    stmt = stmt.order_by(Conversation.updated_at.desc()).limit(limit).offset(offset)
+    stmt = stmt.order_by(Conversation.updated_at.desc(), Conversation.id.desc()).limit(limit).offset(offset)
     return list(session.execute(stmt).scalars().all())
 
 
@@ -436,6 +436,20 @@ def create_message_for_user(
     if conv is None:
         raise OwnershipViolationError("Conversation does not exist or belongs to another user.")
 
+    latest_stmt = (
+        select(Message.created_at)
+        .where(
+            Message.conversation_id == cid,
+            Message.user_id == uid,
+        )
+        .order_by(Message.created_at.desc(), Message.id.desc())
+        .limit(1)
+    )
+    latest_ts = _normalize_utc(session.execute(latest_stmt).scalar_one_or_none())
+    msg_ts = utc_now()
+    if latest_ts is not None and msg_ts <= latest_ts:
+        msg_ts = latest_ts + timedelta(microseconds=1)
+
     msg = Message(
         conversation_id=cid,
         user_id=uid,
@@ -445,9 +459,10 @@ def create_message_for_user(
         provider=provider,
         retrieval_mode=retrieval_mode,
         is_error=bool(is_error),
+        created_at=msg_ts,
     )
     session.add(msg)
-    conv.updated_at = utc_now()
+    conv.updated_at = msg_ts
     session.flush()
     return msg
 
@@ -457,16 +472,35 @@ def list_messages_for_conversation(
     conversation_id: uuid.UUID | str,
     user_id: uuid.UUID | str,
 ) -> list[Message]:
-    """List messages for a conversation only if owned by `user_id`."""
+    """List all messages for a conversation owned by `user_id` in chronological order."""
     stmt = (
         select(Message)
         .where(
             Message.conversation_id == _as_uuid(conversation_id),
             Message.user_id == _as_uuid(user_id),
         )
-        .order_by(Message.created_at.asc())
+        .order_by(Message.created_at.asc(), Message.id.asc())
     )
     return list(session.execute(stmt).scalars().all())
+
+
+def delete_error_message_for_user(
+    session: Session,
+    *,
+    user_id: uuid.UUID | str,
+    conversation_id: uuid.UUID | str,
+    message_id: uuid.UUID | str,
+) -> bool:
+    """Delete a failed (`is_error=True`) message strictly inside an owned conversation."""
+    stmt = delete(Message).where(
+        Message.id == _as_uuid(message_id),
+        Message.conversation_id == _as_uuid(conversation_id),
+        Message.user_id == _as_uuid(user_id),
+        Message.is_error.is_(True),
+    )
+    result = session.execute(stmt)
+    session.flush()
+    return int(result.rowcount or 0) > 0
 
 
 # ==========================================

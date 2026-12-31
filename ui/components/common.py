@@ -5,6 +5,7 @@ Shared UI helper components: page headers, empty states, and multi-stage PDF upl
 from __future__ import annotations
 
 import html
+from collections.abc import Callable
 from typing import Any
 
 import streamlit as st
@@ -18,6 +19,75 @@ from ui.services import (
 )
 from ui.state import open_document_workspace
 from ui.theme import lucide_icon
+
+
+def has_streamlit_runtime() -> bool:
+    """Return True only when running inside an active Streamlit ScriptRunContext."""
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+        return get_script_run_ctx(suppress_warning=True) is not None
+    except Exception:
+        return False
+
+
+def run_live_section(
+    render_fn: Callable[[], None],
+    *,
+    active: bool,
+    interval_seconds: int = 3,
+) -> None:
+    """Auto-refresh a UI section with ``st.fragment`` while background work is active."""
+    if active and has_streamlit_runtime() and callable(getattr(st, "fragment", None)):
+        @st.fragment(run_every=interval_seconds)
+        def _live_fragment() -> None:
+            render_fn()
+
+        _live_fragment()
+        return
+    render_fn()
+
+
+def render_worker_status_banner(
+    *,
+    queued_count: int,
+    running_count: int,
+    refresh_seconds: int = 3,
+) -> None:
+    """Render a clear status notice explaining standalone worker execution and auto-refresh."""
+    if running_count > 0:
+        icon_html = lucide_icon("cpu", size=16, color="#4F46E5")
+        st.html(
+            f"""
+            <div style="display:flex;align-items:center;gap:10px;padding:0.7rem 0.95rem;
+                        background:#EEF2FF;border:1px solid #C7D2FE;border-radius:10px;
+                        margin-bottom:0.85rem;color:#312E81;font-size:0.83rem;">
+                {icon_html}
+                <div>
+                    <strong>Background worker active:</strong>
+                    Processing your document queue now. Progress updates automatically every {int(refresh_seconds)}s.
+                </div>
+            </div>
+            """
+        )
+    elif queued_count > 0:
+        icon_html = lucide_icon("info", size=16, color="#B45309")
+        st.html(
+            f"""
+            <div style="display:flex;align-items:flex-start;gap:10px;padding:0.75rem 0.95rem;
+                        background:#FFFBEB;border:1px solid #FDE68A;border-radius:10px;
+                        margin-bottom:0.85rem;color:#78350F;font-size:0.83rem;line-height:1.45;">
+                <div style="margin-top:1px;">{icon_html}</div>
+                <div>
+                    <strong>Waiting for background worker:</strong>
+                    In PostgreSQL mode, queued jobs are processed by the standalone worker process.
+                    Start it in a second terminal with
+                    <code style="background:rgba(120,53,15,0.08);padding:1px 6px;border-radius:5px;">.\\venv\\Scripts\\python.exe worker.py</code>
+                    if it is not already running. This view refreshes automatically every {int(refresh_seconds)}s.
+                </div>
+            </div>
+            """
+        )
 
 
 def render_page_header(title: str, subtitle: str, badge: str | None = None) -> None:

@@ -41,6 +41,7 @@ from ui.services import (
 from ui.state import (
     SUGGESTED_QUESTIONS,
     WELCOME_MESSAGE,
+    _normalize_pg_uuid,
     append_message,
     create_conversation,
     get_active_conversation,
@@ -49,7 +50,9 @@ from ui.state import (
     open_conversation,
     open_document_workspace,
     reconcile_workspace_state,
+    remove_error_message,
     set_viewer_page,
+    sync_conversation_from_db,
 )
 from ui.theme import lucide_icon
 
@@ -300,11 +303,12 @@ def _process_user_question(
     doc: dict[str, Any],
     conv: dict[str, Any],
     append_user: bool = True,
+    request_id: str | None = None,
 ) -> None:
     """Optionally append user question, invoke qa_engine, and store assistant reply or error."""
     conv_id = conv["id"]
     if append_user:
-        append_message(conv_id, "user", question_text)
+        append_message(conv_id, "user", question_text, request_id=request_id)
     top_k = int(st.session_state.get("retrieval_top_k", 4))
 
     try:
@@ -328,6 +332,7 @@ def _process_user_question(
             sources=result.get("sources", []),
             provider=provider_used,
             is_error=False,
+            request_id=request_id,
         )
     except Exception as exc:
         friendly_msg = log_and_format_error("question answering", exc)
@@ -338,6 +343,7 @@ def _process_user_question(
             sources=[],
             provider=None,
             is_error=True,
+            request_id=request_id,
         )
 
 
@@ -850,15 +856,26 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
     total_pages = max(1, int(doc.get("total_pages", 1)))
 
     conv = get_active_conversation()
-    if not conv or conv.get("document_id") != doc_id:
+    if is_postgres_mode():
+        doc_cmp = _normalize_pg_uuid(doc_id) or doc_id
+        conv_doc_cmp = (_normalize_pg_uuid(conv.get("document_id")) or conv.get("document_id")) if conv else None
+        doc_matches = bool(conv and conv_doc_cmp == doc_cmp)
+    else:
+        doc_matches = bool(conv and conv.get("document_id") == doc_id)
+
+    if not doc_matches:
         open_document_workspace(doc)
         conv = get_active_conversation()
 
     if conv is None:
         conv = create_conversation(doc)
+    elif is_postgres_mode():
+        synced_conv = sync_conversation_from_db(conv["id"])
+        if synced_conv is not None:
+            conv = synced_conv
 
     conv_id = conv["id"]
-    messages = conv.get("messages", [])
+    messages = list(conv.get("messages", []))
 
     sparkle_svg = lucide_icon("sparkles", size=16, color="#6366F1")
     with st.container(key="ws_ai_header"):
@@ -947,6 +964,27 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
     pending_q = st.session_state.get("pending_question")
     pending_retry = st.session_state.get("pending_retry_question")
 
+    if messages:
+        user_turn_total = sum(1 for m in messages if m.get("role") == "user")
+        turn_label = (
+            f"{user_turn_total} question{'s' if user_turn_total != 1 else ''}"
+            if user_turn_total > 0
+            else "Conversation"
+        )
+        hint_label = (
+            "Chronological thread · Scroll up for earlier Q&A"
+            if user_turn_total > 1
+            else "Chronological thread"
+        )
+        st.html(
+            f"""
+            <div class="ws-chat-history-bar" data-qa-count="{user_turn_total}" data-msg-count="{len(messages)}">
+                <span><strong>{html.escape(turn_label)}</strong> · {len(messages)} messages</span>
+                <span style="color:#64748B;">{html.escape(hint_label)}</span>
+            </div>
+            """
+        )
+
     # Chat message stream (adaptive height + autoscroll via .st-key-ws_chat_stream)
     chat_container = st.container(
         key="ws_chat_stream",
@@ -985,6 +1023,7 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
                         key=f"suggest_{conv_id}_{idx}",
                     ):
                         st.session_state.pending_question = SUGGESTION_PROMPTS.get(label, label)
+                        st.session_state.pending_question_id = uuid.uuid4().hex
                         st.rerun()
 
         # Compute failed OCR page set once per rerun instead of inside each assistant bubble
@@ -992,13 +1031,18 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
             get_failed_ocr_pages(doc.get("storage_dir", ""), document_id=doc_id).keys()
         )
 
-        # Conversation Messages
+        # Conversation Messages (render every persisted message in strict chronological order)
+        question_turn = 0
         for msg_idx, msg in enumerate(messages):
             role = msg.get("role", "assistant")
             content = msg.get("content", "")
 
             if role == "user":
+                question_turn += 1
+                if msg_idx > 0:
+                    st.html('<div class="chat-turn-divider"></div>')
                 st.html(
+                    f'<div class="chat-role-label-user"><span>Question {question_turn}</span></div>'
                     f'<div class="chat-bubble-user">{html.escape(content)}</div>'
                 )
             elif msg.get("is_error"):
@@ -1019,8 +1063,13 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
                             icon=":material/refresh:",
                             key=f"retry_qa_{conv_id}_{msg_idx}",
                         ):
-                            conv["messages"].pop(msg_idx)
+                            remove_error_message(
+                                conv_id,
+                                message_id=msg.get("id"),
+                                msg_idx=msg_idx,
+                            )
                             st.session_state.pending_retry_question = prev_question
+                            st.session_state.pending_retry_id = uuid.uuid4().hex
                             st.rerun()
             else:
                 provider = msg.get("provider")
@@ -1131,11 +1180,15 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
 
         # Handle pending question (new question or retry)
         active_query = st.session_state.get("pending_question")
+        active_request_id = st.session_state.get("pending_question_id")
         st.session_state.pending_question = None
+        st.session_state.pending_question_id = None
         is_retry_run = False
         if not active_query:
             active_query = st.session_state.get("pending_retry_question")
+            active_request_id = st.session_state.get("pending_retry_id")
             st.session_state.pending_retry_question = None
+            st.session_state.pending_retry_id = None
             is_retry_run = bool(active_query)
 
         if active_query:
@@ -1156,6 +1209,7 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
                     doc,
                     conv,
                     append_user=not is_retry_run,
+                    request_id=active_request_id,
                 )
             thinking_placeholder.empty()
             st.rerun()
@@ -1181,6 +1235,7 @@ def _render_chat_assistant_column(doc: dict[str, Any]) -> None:
     if submitted:
         if user_query and user_query.strip():
             st.session_state.pending_question = user_query.strip()
+            st.session_state.pending_question_id = uuid.uuid4().hex
             st.rerun()
         else:
             st.warning("Please enter a question before sending.")
@@ -1235,9 +1290,18 @@ def render_workspace(documents: list[dict[str, Any]]) -> None:
                 st.rerun()
 
         with bar_mid:
+            selected_cmp = (
+                (_normalize_pg_uuid(selected_id) or selected_id)
+                if is_postgres_mode()
+                else selected_id
+            )
             doc_convs = [
                 c for c in get_conversations_sorted()
-                if c.get("document_id") == selected_id
+                if (
+                    (_normalize_pg_uuid(c.get("document_id")) == selected_cmp)
+                    if is_postgres_mode()
+                    else (c.get("document_id") == selected_cmp)
+                )
             ]
             if doc_convs:
                 conv_ids = [c["id"] for c in doc_convs]
@@ -1254,7 +1318,12 @@ def render_workspace(documents: list[dict[str, Any]]) -> None:
                     for c in doc_convs
                 }
                 active_cid = st.session_state.get("active_conversation_id")
-                conv_idx = conv_ids.index(active_cid) if active_cid in conv_ids else 0
+                canonical_active_cid = (
+                    (_normalize_pg_uuid(active_cid) or active_cid)
+                    if is_postgres_mode() and active_cid
+                    else active_cid
+                )
+                conv_idx = conv_ids.index(canonical_active_cid) if canonical_active_cid in conv_ids else 0
                 conv_switch_key = f"workspace_conv_switcher_{selected_id}"
                 if (
                     st.session_state.pop("_sync_conv_switcher", False)
@@ -1265,7 +1334,7 @@ def render_workspace(documents: list[dict[str, Any]]) -> None:
 
                 def _on_conv_switch_change(
                     key_name: str = conv_switch_key,
-                    curr_cid: str | None = active_cid,
+                    curr_cid: str | None = canonical_active_cid,
                 ) -> None:
                     picked = st.session_state.get(key_name)
                     if picked and picked != curr_cid:

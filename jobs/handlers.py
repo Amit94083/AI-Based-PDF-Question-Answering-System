@@ -536,7 +536,7 @@ def handle_ocr_index_job(
         )
 
     extracted_text = str(ocr_result.get("text") or "")
-    if not extracted_text.strip():
+    if not extracted_text.strip() or int(ocr_result.get("successful_pages", 0)) <= 0:
         raise document_manager.PDFValidationError("No text could be extracted from the PDF.")
 
     progress.update(

@@ -32,6 +32,7 @@ from ui.services import (
     invalidate_documents_cache,
     list_user_documents_with_status,
     log_and_format_error,
+    resolve_document_display_status,
     retry_job,
 )
 from ui.state import open_document_workspace
@@ -283,14 +284,18 @@ def render_dashboard(documents: list[dict[str, Any]]) -> None:
 
         for doc in recent_docs[:4]:
             doc_id = doc["document_id"]
-            doc_status = str(doc.get("status", "completed")).lower()
             ocr_job = doc.get("ocr_job") if pg_mode else None
             sum_job = doc.get("summary_job") if pg_mode else None
-            if doc_status != "completed" and ocr_job and ocr_job.get("is_active"):
-                effective_status = "processing" if ocr_job.get("status") == "running" else "pending"
-            else:
-                effective_status = doc_status
+            effective_status, failed_ocr_pages = resolve_document_display_status(
+                doc,
+                ocr_job=ocr_job,
+                pg_mode=pg_mode,
+                check_ocr_failures=True,
+            )
+            doc_status = str(doc.get("status", "completed")).lower()
             is_ready = effective_status == "completed"
+            is_partial = (not pg_mode) and (effective_status == "partial_extraction")
+            can_open = (is_ready or is_partial) and (doc_id in ready_docs_by_id)
             try:
                 file_size = format_file_size(doc.get("pdf_path", ""), document_id=doc_id)
             except OwnershipViolationError:
@@ -308,6 +313,13 @@ def render_dashboard(documents: list[dict[str, Any]]) -> None:
                 sub_detail = f"{doc.get('total_pages', 0)} pages · {doc.get('total_chunks', 0)} chunks · {file_size} · Uploaded {date_str}"
                 if sum_job and sum_job.get("is_active"):
                     sub_detail = f"{sub_detail} · Summary: {sum_job.get('stage', sum_job.get('status'))}"
+            elif is_partial:
+                status_badge = '<span class="status-pill status-pill-warn">Partial extraction</span>'
+                failed_cnt = max(int(doc.get("failed_pages") or 0), len(failed_ocr_pages))
+                total_p = int(doc.get("total_pages") or 0)
+                succ_p = int(doc.get("successful_pages", max(0, total_p - failed_cnt)))
+                missing_note = f"{failed_cnt} page(s) failed" if failed_cnt > 0 else "some pages unavailable"
+                sub_detail = f"{succ_p}/{total_p} pages extracted ({missing_note}) · {doc.get('total_chunks', 0)} chunks · {file_size} · Uploaded {date_str}"
             elif effective_status == "failed":
                 status_badge = '<span class="status-pill" style="background:rgba(239,68,68,0.12);color:#DC2626;">Failed</span>'
                 err_hint = (ocr_job or {}).get("error_summary") or "Processing failed"
@@ -354,7 +366,7 @@ def render_dashboard(documents: list[dict[str, Any]]) -> None:
                         "Open Workspace",
                         type="secondary",
                         icon=":material/open_in_new:",
-                        disabled=not (is_ready and doc_id in ready_docs_by_id),
+                        disabled=not can_open,
                         width="stretch",
                         key=f"dash_open_{doc_id}",
                     ):

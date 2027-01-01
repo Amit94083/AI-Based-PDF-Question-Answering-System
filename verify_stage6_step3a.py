@@ -342,6 +342,44 @@ class Stage6Step3AFoundationTests(unittest.TestCase):
             self.assertTrue(Path(tenant_meta["pdf_path"]).exists())
             self.assertTrue((Path(tenant_meta["storage_dir"]) / "metadata.json").exists())
 
+    def test_09_save_uploaded_pdf_handles_long_filenames_in_deep_tenant_dir(self) -> None:
+        deep_root = self.tmpdir / ("nested_" + "x" * 24)
+        data_dir = deep_root / "document_data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        pdf_bytes = _sample_pdf_bytes()
+        uid = uuid.uuid4()
+
+        with (
+            patch.object(document_manager, "DOCUMENT_DATA_FOLDER", data_dir),
+            patch.object(document_manager, "DOCUMENTS_FOLDER", deep_root / "documents"),
+        ):
+            for fname in (
+                "CH_01_Lexical_Analysis_&_Syntax_AnalysisNotesLexical_An (2).pdf",
+                f"{'Very_Long_Academic_Document_Title_' * 5}end.pdf",
+            ):
+                saved = document_manager.save_uploaded_pdf(
+                    _FakeUpload(fname, pdf_bytes),
+                    tenant_user_id=uid,
+                )
+                saved_path = Path(saved["pdf_path"])
+                self.assertTrue(saved_path.exists())
+                self.assertEqual(saved["original_filename"], fname)
+                self.assertTrue(saved_path.name.startswith(f"{saved['document_id']}_"))
+                self.assertLessEqual(len(str(saved_path)), 245)
+
+            # Failure during atomic_write_bytes must not leave an empty tenant doc directory
+            fail_doc_id = uuid.uuid4()
+            with (
+                patch.object(document_manager, "atomic_write_bytes", side_effect=OSError("disk error")),
+                self.assertRaises(OSError),
+            ):
+                document_manager.save_uploaded_pdf(
+                    _FakeUpload("cleanup_on_fail.pdf", pdf_bytes),
+                    tenant_user_id=uid,
+                    document_id=fail_doc_id,
+                )
+            self.assertFalse(document_manager.get_tenant_document_dir(uid, fail_doc_id).exists())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

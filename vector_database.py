@@ -1,6 +1,7 @@
 
 import os
 import json
+import math
 import re
 import threading
 import uuid
@@ -21,8 +22,9 @@ INDEX_MANIFEST_FILENAME = "index_manifest.json"
 INDEX_MANIFEST_VERSION = 1
 _GENERATION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-# Thread-safe bounded LRU cache for loaded FAISS indexes and chunk metadata,
-# keyed by (resolved_storage_dir, generation_id, manifest_mtime_ns, manifest_size,
+# Thread-safe bounded LRU cache for loaded FAISS indexes, chunk metadata, and
+# precomputed corpus lexical inverted indexes, keyed by
+# (resolved_storage_dir, generation_id, manifest_mtime_ns, manifest_size,
 # index_mtime_ns, index_size, chunks_mtime_ns, chunks_size).
 _VDB_CACHE_MAX_ENTRIES = 16
 _VDB_CACHE_LOCK = threading.Lock()
@@ -30,18 +32,27 @@ _VDB_CACHE: OrderedDict[
     tuple[str, str, int, int, int, int, int, int],
     tuple[Any, tuple[dict, ...]],
 ] = OrderedDict()
+_LEX_CORPUS_CACHE: OrderedDict[
+    tuple[str, str, int, int, int, int, int, int],
+    dict[str, Any],
+] = OrderedDict()
 
 
 def invalidate_vector_database_cache(storage_dir: str | Path | None = None) -> None:
-    """Evict cached FAISS index/chunks for `storage_dir` (or clear all entries when None)."""
+    """Evict cached FAISS index/chunks and lexical indexes for `storage_dir` (or all when None)."""
     with _VDB_CACHE_LOCK:
         if storage_dir is None:
             _VDB_CACHE.clear()
+            _LEX_CORPUS_CACHE.clear()
             return
         resolved = str(Path(os.path.abspath(str(storage_dir))).resolve(strict=False))
         stale_keys = [k for k in _VDB_CACHE if k[0] == resolved]
         for k in stale_keys:
             _VDB_CACHE.pop(k, None)
+            _LEX_CORPUS_CACHE.pop(k, None)
+        stale_lex_keys = [k for k in _LEX_CORPUS_CACHE if k[0] == resolved]
+        for k in stale_lex_keys:
+            _LEX_CORPUS_CACHE.pop(k, None)
 
 
 # ==========================================
@@ -99,6 +110,24 @@ def _validate_chunks(chunks: Any) -> list[dict[str, Any]]:
         text = chunk["text"]
         if not isinstance(text, str) or not text:
             raise ValueError(f"Chunk at index {idx} must have a non-empty string 'text' field.")
+
+        if "chunk_index" in chunk and chunk["chunk_index"] is not None:
+            c_idx = chunk["chunk_index"]
+            if isinstance(c_idx, bool) or not isinstance(c_idx, int) or c_idx < 0:
+                raise ValueError(f"Chunk at index {idx} has an invalid 'chunk_index' value.")
+
+        if "section_heading" in chunk and chunk["section_heading"] is not None:
+            if not isinstance(chunk["section_heading"], str):
+                raise ValueError(f"Chunk at index {idx} has an invalid 'section_heading' value.")
+
+        if "content_type" in chunk and chunk["content_type"] is not None:
+            if not isinstance(chunk["content_type"], str) or not chunk["content_type"]:
+                raise ValueError(f"Chunk at index {idx} has an invalid 'content_type' value.")
+
+        if "printed_page" in chunk and chunk["printed_page"] is not None:
+            p_page = chunk["printed_page"]
+            if isinstance(p_page, bool) or not isinstance(p_page, (int, str)):
+                raise ValueError(f"Chunk at index {idx} has an invalid 'printed_page' value.")
 
         validated.append(dict(chunk))
 
@@ -437,12 +466,10 @@ def save_vector_database(
 # 3. LOAD VECTOR DATABASE
 # ==========================================
 
-def load_vector_database(storage_dir=VECTOR_FOLDER):
+def _load_vector_database_with_key(storage_dir=VECTOR_FOLDER):
     """
-    Load the active FAISS index and corresponding chunks from `storage_dir`.
-    Uses `index_manifest.json` when present (rejecting any invalid manifest or
-    inconsistent generation files), or falls back cleanly to legacy
-    `index.faiss` + `chunks.json` without migrating or deleting legacy files.
+    Internal loader returning `(index, chunks, cache_key)` so retrieval helpers can
+    reuse cached pre-tokenized lexical indexes tied to the loaded snapshot version.
     """
     import document_manager
 
@@ -503,8 +530,10 @@ def load_vector_database(storage_dir=VECTOR_FOLDER):
             cached = _VDB_CACHE.get(cache_key)
             if cached is not None:
                 _VDB_CACHE.move_to_end(cache_key)
+                if cache_key in _LEX_CORPUS_CACHE:
+                    _LEX_CORPUS_CACHE.move_to_end(cache_key)
                 cached_index, cached_chunks = cached
-                return cached_index, [dict(c) for c in cached_chunks]
+                return cached_index, [dict(c) for c in cached_chunks], cache_key
 
         try:
             index, validated_chunks = _reopen_and_validate_generation(
@@ -559,8 +588,10 @@ def load_vector_database(storage_dir=VECTOR_FOLDER):
             cached = _VDB_CACHE.get(cache_key)
             if cached is not None:
                 _VDB_CACHE.move_to_end(cache_key)
+                if cache_key in _LEX_CORPUS_CACHE:
+                    _LEX_CORPUS_CACHE.move_to_end(cache_key)
                 cached_index, cached_chunks = cached
-                return cached_index, [dict(c) for c in cached_chunks]
+                return cached_index, [dict(c) for c in cached_chunks], cache_key
 
         try:
             index = faiss.read_index(str(index_path))
@@ -582,19 +613,519 @@ def load_vector_database(storage_dir=VECTOR_FOLDER):
             invalidate_vector_database_cache(storage_dir)
             raise
 
-    immutable_chunks = tuple(
-        {"page": c["page"], "text": c["text"]} for c in validated_chunks
-    )
+    immutable_chunks = tuple(dict(c) for c in validated_chunks)
 
     with _VDB_CACHE_LOCK:
         # Remove older versions for this same storage_dir so rebuilt files don't linger
         for old_k in [k for k in _VDB_CACHE if k[0] == resolved_dir]:
             _VDB_CACHE.pop(old_k, None)
+            _LEX_CORPUS_CACHE.pop(old_k, None)
         _VDB_CACHE[cache_key] = (index, immutable_chunks)
         while len(_VDB_CACHE) > _VDB_CACHE_MAX_ENTRIES:
-            _VDB_CACHE.popitem(last=False)
+            evicted_k, _ = _VDB_CACHE.popitem(last=False)
+            _LEX_CORPUS_CACHE.pop(evicted_k, None)
 
-    return index, [dict(c) for c in immutable_chunks]
+    return index, [dict(c) for c in immutable_chunks], cache_key
+
+
+def load_vector_database(storage_dir=VECTOR_FOLDER):
+    """
+    Load the saved FAISS index and chunks using read-only generation manifest verification
+    (or legacy `index.faiss` + `chunks.json` fallback), returning `(index, chunks)`.
+    """
+    index, chunks, _ = _load_vector_database_with_key(storage_dir)
+    return index, chunks
+
+
+_DEFAULT_LOAD_VECTOR_DATABASE = load_vector_database
+
+
+_LEXICAL_STOPWORDS = frozenset(
+    {
+        "a", "about", "above", "across", "after", "all", "along", "also", "an", "and",
+        "any", "are", "as", "at", "be", "because", "been", "being", "between", "both",
+        "but", "by", "can", "come", "connected", "could", "describe", "detail", "detailed",
+        "did", "different", "discuss", "do", "document", "does", "done", "during", "each",
+        "explain", "file", "find", "for", "from", "full", "further", "give", "had", "has",
+        "have", "having", "he", "her", "here", "his", "how", "i", "if", "in", "include",
+        "including", "into", "is", "it", "its", "just", "key", "list", "main", "major",
+        "many", "me", "more", "most", "much", "my", "no", "not", "of", "on", "only", "or",
+        "other", "our", "out", "outline", "over", "own", "page", "pages", "pdf", "please",
+        "primary", "related", "report", "same", "section", "sections", "she", "should",
+        "show", "so", "some", "such", "summarize", "summary", "tell", "than", "that",
+        "the", "their", "them", "then", "there", "these", "they", "this", "those",
+        "through", "to", "under", "until", "up", "use", "used", "using", "very", "was",
+        "we", "were", "what", "when", "where", "which", "while", "who", "whom", "why",
+        "will", "with", "within", "without", "work", "works", "would", "you", "your",
+    }
+)
+
+
+_PROSE_SINGLE_CHAR_STOPWORDS = frozenset({"a", "i"})
+_MATH_SYMBOLS = frozenset("∑∫∏√≤≥≠≈∈∉∀∃∇∂±×÷∞παβγδεθλμστωΔΣΩΦΨ→⇒⇔")
+_CONTRACTION_TAIL_RE = re.compile(
+    r"(?<=[A-Za-z0-9])['’](?:s|t|m|d|re|ve|ll)\b",
+    flags=re.IGNORECASE,
+)
+_LEX_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])--?[A-Za-z][A-Za-z0-9_-]*"
+    r"|[A-Za-z0-9]+(?:(?:[._:/-]|::)[A-Za-z0-9]+)*"
+    r"|[∑∫∏√≤≥≠≈∈∉∀∃∇∂±×÷∞παβγδεθλμστωΔΣΩΦΨ→⇒⇔]"
+)
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+_OPTIONAL_CHUNK_META_KEYS = ("chunk_index", "section_heading", "content_type", "printed_page")
+
+
+def _singularize_token(token: str) -> str:
+    if len(token) < 4 or not token.isalpha():
+        return token
+    if len(token) > 4 and token.endswith("ies"):
+        return token[:-3] + "y"
+    if len(token) > 4 and token.endswith("es") and not token.endswith(("ses", "xes", "zes", "ches", "shes")):
+        return token[:-1]
+    if len(token) > 3 and token.endswith("s") and not token.endswith(("ss", "us", "is")):
+        return token[:-1]
+    return token
+
+
+def _split_camel_subterms(raw_token: str) -> list[str]:
+    """Split camelCase / PascalCase identifiers without losing alphanumeric sequences."""
+    if not _CAMEL_BOUNDARY_RE.search(raw_token):
+        return []
+    spaced = _CAMEL_BOUNDARY_RE.sub(" ", raw_token)
+    parts: list[str] = []
+    for p in spaced.split():
+        low = p.lower()
+        if low and low not in _LEXICAL_STOPWORDS and low not in _PROSE_SINGLE_CHAR_STOPWORDS:
+            parts.append(low)
+    return parts
+
+
+def _is_technical_identifier(raw_tok: str, cleaned_low: str) -> bool:
+    """Identify code/version/protocol/numeric-section identifiers needing high lexical precision."""
+    if not cleaned_low:
+        return False
+    if cleaned_low.startswith("-"):
+        return True
+    if "_" in cleaned_low or "/" in cleaned_low or "::" in cleaned_low:
+        return True
+    if "." in cleaned_low and any(c.isdigit() for c in cleaned_low):
+        return True
+    if "." in cleaned_low:
+        return True
+    if _CAMEL_BOUNDARY_RE.search(raw_tok):
+        return True
+    if "-" in raw_tok:
+        # Hyphenated technical identifiers (SHA-256, UTF-8, TCP-IP, x86-64), not ordinary English words
+        if any(c.isdigit() for c in raw_tok):
+            return True
+        if any(len(seg) >= 2 and seg.isupper() for seg in raw_tok.split("-")):
+            return True
+    return False
+
+
+def _expand_token_variants(raw_tok: str, *, include_singular: bool = True) -> tuple[str, list[str], bool]:
+    """
+    Normalize a raw lexical token into `(canonical_token, sub_variants, is_identifier)`.
+    Handles CLI flags, snake_case, camelCase, dotted versions/sections, HTTP/2, SHA-256,
+    math symbols, and meaningful single-character variables.
+    """
+    if len(raw_tok) == 1 and raw_tok in _MATH_SYMBOLS:
+        return raw_tok, [raw_tok], False
+
+    raw_stripped = raw_tok.strip("._:/")
+    # Keep leading '-' / '--' for CLI flags while stripping trailing punctuation
+    while raw_stripped.endswith("-"):
+        raw_stripped = raw_stripped[:-1]
+    if not raw_stripped:
+        return "", [], False
+
+    cleaned = raw_stripped.lower()
+    if len(cleaned) == 1 and cleaned in _PROSE_SINGLE_CHAR_STOPWORDS:
+        return "", [], False
+    if cleaned in _LEXICAL_STOPWORDS:
+        return "", [], False
+
+    is_ident = _is_technical_identifier(raw_stripped, cleaned)
+    variants: list[str] = [cleaned]
+
+    if cleaned.startswith("-"):
+        bare_flag = cleaned.lstrip("-")
+        if bare_flag and bare_flag not in _LEXICAL_STOPWORDS:
+            variants.append(bare_flag)
+            for piece in re.split(r"[-_]+", bare_flag):
+                if piece and piece not in _LEXICAL_STOPWORDS and not (len(piece) == 1 and piece in _PROSE_SINGLE_CHAR_STOPWORDS):
+                    variants.append(piece)
+        return cleaned, variants, True
+
+    # Support version query "1.2.3" matching "v1.2.3" cleanly
+    if re.match(r"^v\d+(?:\.\d+)+$", cleaned):
+        variants.append(cleaned[1:])
+
+    if any(sep in cleaned for sep in ("_", "-", ".", "/", "::")):
+        raw_pieces = re.split(r"([._:/-]+)", raw_stripped)
+        for piece in raw_pieces:
+            if not piece or re.fullmatch(r"[._:/-]+", piece):
+                continue
+            p_low = piece.lower()
+            if p_low in _LEXICAL_STOPWORDS or (len(p_low) == 1 and p_low in _PROSE_SINGLE_CHAR_STOPWORDS):
+                continue
+            variants.append(p_low)
+            for camel_sub in _split_camel_subterms(piece):
+                variants.append(camel_sub)
+            if include_singular:
+                stem = _singularize_token(p_low)
+                if stem != p_low and stem not in _LEXICAL_STOPWORDS:
+                    variants.append(stem)
+    else:
+        for camel_sub in _split_camel_subterms(raw_stripped):
+            variants.append(camel_sub)
+            if include_singular:
+                stem = _singularize_token(camel_sub)
+                if stem != camel_sub and stem not in _LEXICAL_STOPWORDS:
+                    variants.append(stem)
+        if include_singular and not is_ident:
+            stem = _singularize_token(cleaned)
+            if stem != cleaned and stem not in _LEXICAL_STOPWORDS:
+                variants.append(stem)
+
+    # Deduplicate variants preserving order
+    dedup_variants: list[str] = []
+    seen_v: set[str] = set()
+    for v in variants:
+        if v and v not in seen_v:
+            seen_v.add(v)
+            dedup_variants.append(v)
+
+    return cleaned, dedup_variants, is_ident
+
+
+def _tokenize_lexical(text: str, *, keep_identifiers: bool = True) -> list[str]:
+    """
+    Tokenize text cleanly for domain/identifier lexical matching:
+    preserves snake_case, camelCase splits, SHA-256, v1.2.3, HTTP/2, 4.1, CLI flags,
+    mathematical symbols, and meaningful single-character tokens.
+    """
+    preprocessed = _CONTRACTION_TAIL_RE.sub("", text or "")
+    raw_tokens = _LEX_TOKEN_RE.findall(preprocessed)
+    out: list[str] = []
+    for raw in raw_tokens:
+        cleaned, variants, _ = _expand_token_variants(raw, include_singular=True)
+        if not cleaned:
+            continue
+        for v in variants:
+            if not keep_identifiers and v == cleaned and len(variants) > 1:
+                continue
+            out.append(v)
+    return out
+
+
+_PAGE_LOCATOR_RE = re.compile(
+    r"\b(?:(?:on|in|from|at|of)\s+)?(?:pages?|pp\.?|pg\.?|p\.)\s*\d+"
+    r"(?:\s*(?:,\s*(?:and\s+)?|and|to|[–\-])\s*\d+)*\b",
+    flags=re.IGNORECASE,
+)
+_TOC_DOT_LEADER_RE = re.compile(r"\.{5,}\s*\d+")
+
+
+def _extract_query_terms(text: str) -> tuple[list[str], set[str], list[str]]:
+    """
+    Return `(unique_terms, exact_identifiers, bigrams)` for a query string.
+    Strips explicit page-number locators (`page 20`, `pages 19 and 20`) so page
+    references match chunk `page` metadata rather than TOC/test-case numbers in text.
+    """
+    cleaned_input = _PAGE_LOCATOR_RE.sub(" ", text or "")
+    preprocessed = _CONTRACTION_TAIL_RE.sub("", cleaned_input)
+    raw_tokens = _LEX_TOKEN_RE.findall(preprocessed)
+    ordered_terms: list[str] = []
+    seen_terms: set[str] = set()
+    identifiers: set[str] = set()
+    filtered_seq: list[str] = []
+
+    for raw in raw_tokens:
+        cleaned, variants, is_ident = _expand_token_variants(raw, include_singular=True)
+        if not cleaned:
+            continue
+        filtered_seq.append(cleaned)
+        if is_ident:
+            identifiers.add(cleaned)
+        for tok in variants:
+            if tok and tok not in seen_terms:
+                seen_terms.add(tok)
+                ordered_terms.append(tok)
+
+    bigrams: list[str] = []
+    for i in range(len(filtered_seq) - 1):
+        bg = f"{filtered_seq[i]} {filtered_seq[i + 1]}"
+        if bg not in bigrams:
+            bigrams.append(bg)
+
+    return ordered_terms, identifiers, bigrams
+
+
+def _is_toc_like_chunk(text: str) -> bool:
+    """Detect Table-of-Contents / Chapter-listing index pages with dot leaders."""
+    low = (text or "").lower()
+    if "table of contents" in low or "details of chapters" in low or "list of figures" in low:
+        return True
+    return len(_TOC_DOT_LEADER_RE.findall(low)) >= 2
+
+
+def _build_corpus_lexical_index(chunks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Precompute lowercase text, token sets, inverted postings, and TOC flags for `chunks`."""
+    chunk_token_sets: list[frozenset[str]] = []
+    chunk_lower_texts: list[str] = []
+    postings: dict[str, list[int]] = {}
+    toc_flags: list[bool] = []
+
+    for idx, chunk in enumerate(chunks):
+        raw_text = str(chunk.get("text") or "")
+        low = raw_text.lower()
+        heading = str(chunk.get("section_heading") or "").strip()
+        searchable = f"{heading}\n{raw_text}" if (heading and heading.lower() not in low) else raw_text
+        tok_set = frozenset(_tokenize_lexical(searchable, keep_identifiers=True))
+        chunk_lower_texts.append(low)
+        chunk_token_sets.append(tok_set)
+        toc_flags.append(_is_toc_like_chunk(low))
+        for tok in tok_set:
+            postings.setdefault(tok, []).append(idx)
+
+    frozen_postings = {tok: tuple(idxs) for tok, idxs in postings.items()}
+    return {
+        "n_chunks": len(chunks),
+        "chunk_token_sets": chunk_token_sets,
+        "chunk_lower_texts": chunk_lower_texts,
+        "postings": frozen_postings,
+        "toc_flags": toc_flags,
+    }
+
+
+def _get_corpus_lexical_index(
+    chunks: list[dict[str, Any]],
+    cache_key: tuple[Any, ...] | None = None,
+) -> dict[str, Any]:
+    """Fetch precomputed lexical corpus index from cache for `cache_key`, or build it."""
+    if cache_key is not None:
+        with _VDB_CACHE_LOCK:
+            cached = _LEX_CORPUS_CACHE.get(cache_key)
+            if cached is not None and cached.get("n_chunks") == len(chunks):
+                _LEX_CORPUS_CACHE.move_to_end(cache_key)
+                return cached
+
+    built = _build_corpus_lexical_index(chunks)
+    if cache_key is not None:
+        with _VDB_CACHE_LOCK:
+            _LEX_CORPUS_CACHE[cache_key] = built
+            _LEX_CORPUS_CACHE.move_to_end(cache_key)
+            while len(_LEX_CORPUS_CACHE) > _VDB_CACHE_MAX_ENTRIES:
+                _LEX_CORPUS_CACHE.popitem(last=False)
+    return built
+
+
+def _compute_query_idf_scores(
+    chunks: list[dict[str, Any]],
+    query_terms: list[str],
+    identifiers: set[str],
+    *,
+    corpus_index: dict[str, Any] | None = None,
+) -> tuple[dict[str, float], list[frozenset[str]], list[str]]:
+    """
+    Compute document-frequency-aware IDF weights using precomputed corpus postings.
+    Exact technical identifiers get strong precision weight while split sub-parts
+    carry reduced weight so generic subwords don't drown exact matches.
+    """
+    c_idx = corpus_index if corpus_index is not None else _build_corpus_lexical_index(chunks)
+    n_chunks = max(1, int(c_idx["n_chunks"]))
+    postings = c_idx["postings"]
+
+    sub_parts: set[str] = set()
+    for ident in identifiers:
+        _, ident_variants, _ = _expand_token_variants(ident, include_singular=True)
+        for v in ident_variants:
+            if v != ident and v not in identifiers:
+                sub_parts.add(v)
+
+    idf_map: dict[str, float] = {}
+    for t in query_terms:
+        df_val = len(postings.get(t, ()))
+        weight = math.log((n_chunks + 1.0) / (df_val + 1.0)) + 1.0
+        if t in identifiers:
+            weight *= 2.0
+        elif t in _MATH_SYMBOLS:
+            weight *= 1.5
+        elif t in sub_parts and t not in identifiers:
+            weight *= 0.35
+        idf_map[t] = weight
+
+    return idf_map, c_idx["chunk_token_sets"], c_idx["chunk_lower_texts"]
+
+
+def _score_chunk_lexical(
+    chunk_idx: int,
+    query_terms: list[str],
+    bigrams: list[str],
+    idf_map: dict[str, float],
+    chunk_token_sets: list[frozenset[str]] | list[set[str]],
+    chunk_lower_texts: list[str],
+    *,
+    penalize_toc: bool = True,
+    toc_flags: list[bool] | None = None,
+) -> float:
+    if not query_terms:
+        return 0.0
+    total_weight = sum(idf_map[t] for t in query_terms)
+    if total_weight <= 0.0:
+        return 0.0
+
+    toks = chunk_token_sets[chunk_idx]
+    matched_weight = sum(idf_map[t] for t in query_terms if t in toks)
+    coverage = matched_weight / total_weight
+
+    phrase_bonus = 0.0
+    low = chunk_lower_texts[chunk_idx]
+    if bigrams:
+        phrase_hits = sum(1 for bg in bigrams if bg in low)
+        if phrase_hits > 0:
+            phrase_bonus = min(0.18, 0.08 * phrase_hits)
+
+    score = min(1.0, coverage + phrase_bonus)
+    is_toc = toc_flags[chunk_idx] if toc_flags is not None else _is_toc_like_chunk(low)
+    if penalize_toc and is_toc:
+        score *= 0.35
+    return score
+
+
+def _collect_lexical_candidate_indices(
+    corpus_index: dict[str, Any],
+    query_terms: list[str],
+    identifiers: set[str],
+    idf_map: dict[str, float],
+    *,
+    max_candidates: int = 120,
+    penalize_toc: bool = True,
+) -> set[int]:
+    """
+    Use cached inverted postings to pull top lexical and exact-identifier candidates
+    from the entire corpus so rare matches beyond FAISS top-200 are never blind spots.
+    """
+    if not query_terms or max_candidates <= 0:
+        return set()
+    postings = corpus_index["postings"]
+    toc_flags = corpus_index["toc_flags"]
+    n_chunks = max(1, int(corpus_index["n_chunks"]))
+
+    scores_by_idx: dict[int, float] = {}
+    exact_ident_hits: set[int] = set()
+    max_df_cutoff = max(250, int(n_chunks * 0.70))
+
+    for t in query_terms:
+        idxs = postings.get(t)
+        if not idxs:
+            continue
+        is_exact = t in identifiers
+        if not is_exact and len(idxs) > max_df_cutoff:
+            continue
+        w = float(idf_map.get(t, 1.0))
+        for idx in idxs:
+            if is_exact:
+                exact_ident_hits.add(idx)
+            scores_by_idx[idx] = scores_by_idx.get(idx, 0.0) + w
+
+    if not scores_by_idx:
+        return set()
+
+    if penalize_toc:
+        for idx in list(scores_by_idx):
+            if toc_flags[idx]:
+                scores_by_idx[idx] *= 0.35
+
+    ranked = sorted(scores_by_idx.items(), key=lambda kv: (-kv[1], kv[0]))
+    chosen = {idx for idx, _ in ranked[:max_candidates]}
+    if exact_ident_hits:
+        ranked_idents = sorted(exact_ident_hits, key=lambda idx: (-scores_by_idx.get(idx, 0.0), idx))
+        chosen.update(ranked_idents[: max(max_candidates, 64)])
+    return chosen
+
+
+def _dense_cosine_for_chunk(index: Any, query_vecs: np.ndarray, chunk_idx: int) -> np.ndarray | float:
+    """Compute exact inner-product cosine similarity for a chunk missed by top-k FAISS."""
+    vec = np.asarray(index.reconstruct(int(chunk_idx)), dtype=np.float32)
+    norm = float(np.linalg.norm(vec))
+    if norm > 0.0 and abs(norm - 1.0) > 1e-4:
+        vec = vec / norm
+    if query_vecs.ndim == 1:
+        return float(np.dot(query_vecs, vec))
+    return query_vecs @ vec
+
+
+def _format_chunk_result(chunk: dict[str, Any], score: float) -> dict[str, Any]:
+    """Build standard search output dict preserving the public `page`/`text`/`score` interface."""
+    return {
+        "page": int(chunk["page"]),
+        "text": chunk["text"],
+        "score": float(score),
+    }
+
+
+def _fetch_corpus_for_search(storage_dir: str | Path) -> tuple[Any, list[dict[str, Any]], tuple[Any, ...] | None]:
+    """Load vector index and chunks, reusing cached lexical key unless `load_vector_database` is mocked."""
+    if load_vector_database is _DEFAULT_LOAD_VECTOR_DATABASE:
+        return _load_vector_database_with_key(storage_dir)
+    index, chunks = load_vector_database(storage_dir)
+    return index, chunks, None
+
+
+def _blend_hybrid_score(
+    dense_score: float,
+    lex_score: float,
+    *,
+    use_lexical: bool,
+) -> float:
+    """
+    Combine normalized FAISS cosine similarity with IDF-weighted lexical overlap.
+    Preserves strong semantic paraphrases when `lex_score == 0` while allowing
+    strong lexical/identifier matches to boost or rescue exact technical chunks.
+    """
+    d = max(0.0, float(dense_score))
+    if d >= 0.995:
+        return min(1.0, d)
+    if not use_lexical:
+        return min(1.0, d)
+    l = max(0.0, min(1.0, float(lex_score)))
+    semantic_anchor = 0.85 * d
+    hybrid = (0.58 * d) + (0.42 * l) + (0.14 * min(d, l))
+    return min(1.0, max(semantic_anchor, hybrid))
+
+
+def _apply_neighbor_continuity_boost(
+    pool_by_idx: dict[int, dict[str, Any]],
+    chunks: list[dict[str, Any]],
+    score_key: str = "full_score",
+    dense_key: str = "full_dense",
+) -> None:
+    """
+    Gently pull lower-scoring continuation chunks closer to an adjacent high-scoring
+    neighbor on the same/adjacent page without inflating already-high anchor scores.
+    """
+    if len(pool_by_idx) < 2:
+        return
+    base_scores = {idx: float(item[score_key]) for idx, item in pool_by_idx.items()}
+    for idx, item in pool_by_idx.items():
+        base_score = base_scores[idx]
+        if float(item.get(dense_key, 0.0)) < 0.15 and base_score < 0.15:
+            continue
+        cur_page = int(chunks[idx]["page"])
+        best_nb = 0.0
+        for offset in (-1, 1):
+            nb_idx = idx + offset
+            if nb_idx in base_scores:
+                nb_page = int(chunks[nb_idx]["page"])
+                if abs(nb_page - cur_page) <= 1 and base_scores[nb_idx] >= 0.30:
+                    best_nb = max(best_nb, base_scores[nb_idx])
+        if best_nb > base_score:
+            boosted = min(best_nb - 0.01, base_score + 0.25 * (best_nb - base_score) + 0.08 * best_nb)
+            if boosted > base_score:
+                item[score_key] = min(0.99, boosted)
 
 
 # ==========================================
@@ -607,7 +1138,7 @@ def search_similar_chunks(
     storage_dir=VECTOR_FOLDER
 ):
     """
-    Find relevant PDF chunks using semantic search.
+    Find relevant PDF chunks using hybrid FAISS semantic + cached IDF-weighted lexical search.
     Searches only the selected document database.
     """
 
@@ -617,48 +1148,99 @@ def search_similar_chunks(
     if top_k <= 0:
         raise ValueError("top_k must be greater than zero.")
 
-    index, chunks = load_vector_database(
-        storage_dir
-    )
+    index, chunks, cache_key = _fetch_corpus_for_search(storage_dir)
 
     if index.ntotal == 0:
         return []
 
-    # Convert question into an embedding
     emb_model = get_embedding_model()
     query_embedding = emb_model.encode(
         [question],
         convert_to_numpy=True
     )
-
     query_embedding = np.asarray(
         query_embedding,
         dtype=np.float32
     )
-
-    # Normalize query vector
     faiss.normalize_L2(query_embedding)
 
-    # Search FAISS index
+    cand_k = min(max(int(top_k) * 30, 200), index.ntotal)
     scores, indices = index.search(
         query_embedding,
-        min(top_k, index.ntotal)
+        cand_k
     )
 
-    results = []
+    corpus_index = _get_corpus_lexical_index(chunks, cache_key=cache_key)
+    query_terms, identifiers, bigrams = _extract_query_terms(question)
+    penalize_toc = not any(
+        tok in (question or "").lower()
+        for tok in ("table of contents", "details of chapters", "list of figures", "toc")
+    )
+    idf_map, chunk_token_sets, chunk_lower_texts = _compute_query_idf_scores(
+        chunks,
+        query_terms,
+        identifiers,
+        corpus_index=corpus_index,
+    )
+    toc_flags = corpus_index["toc_flags"]
 
-    for score, idx in zip(scores[0], indices[0]):
+    dense_by_idx: dict[int, float] = {}
+    for dense_sc, idx in zip(scores[0], indices[0]):
+        if idx != -1:
+            dense_by_idx[int(idx)] = float(dense_sc)
 
-        if idx == -1:
-            continue
+    # Pull full-corpus lexical / exact-identifier candidates so rare matches outside top-k dense are included
+    lex_candidate_idxs = _collect_lexical_candidate_indices(
+        corpus_index,
+        query_terms,
+        identifiers,
+        idf_map,
+        max_candidates=max(int(top_k) * 20, 120),
+        penalize_toc=penalize_toc,
+    )
+    for extra_idx in lex_candidate_idxs:
+        if extra_idx not in dense_by_idx:
+            dense_by_idx[extra_idx] = float(_dense_cosine_for_chunk(index, query_embedding[0], extra_idx))
 
-        results.append({
-            "page": chunks[idx]["page"],
-            "text": chunks[idx]["text"],
-            "score": float(score)
-        })
+    candidates = []
+    for i, raw_dense in dense_by_idx.items():
+        lex_sc = _score_chunk_lexical(
+            i,
+            query_terms,
+            bigrams,
+            idf_map,
+            chunk_token_sets,
+            chunk_lower_texts,
+            penalize_toc=penalize_toc,
+            toc_flags=toc_flags,
+        )
+        adj_dense = float(raw_dense)
+        if penalize_toc and toc_flags[i]:
+            adj_dense *= 0.55
+        candidates.append(
+            {
+                "idx": i,
+                "chunk": chunks[i],
+                "dense": adj_dense,
+                "lex": lex_sc,
+            }
+        )
 
-    return results
+    use_lexical = any(c["lex"] >= 0.15 for c in candidates)
+    pool_by_idx = {c["idx"]: c for c in candidates}
+    for c in candidates:
+        c["score"] = _blend_hybrid_score(c["dense"], c["lex"], use_lexical=use_lexical)
+    if use_lexical:
+        _apply_neighbor_continuity_boost(
+            pool_by_idx,
+            chunks,
+            score_key="score",
+            dense_key="dense",
+        )
+
+    candidates.sort(key=lambda item: (item["score"], item["dense"]), reverse=True)
+
+    return [_format_chunk_result(c["chunk"], c["score"]) for c in candidates[:top_k]]
 
 
 def search_diverse_focused_chunks(
@@ -668,10 +1250,8 @@ def search_diverse_focused_chunks(
     storage_dir: str = VECTOR_FOLDER,
 ) -> list[dict]:
     """
-    Relevance-preserving multi-concept retrieval for focused questions mentioning
-    distinct concepts (e.g., "Explain open and closed sets.").
-    Uses one batched embedding pass, overlap deduplication, and minimum relevance
-    checks so multiple concepts are represented without forcing irrelevant hits.
+    Relevance-preserving hybrid multi-concept retrieval for focused questions
+    mentioning distinct entities or concepts.
     """
     if not question or not question.strip():
         raise ValueError("Question cannot be empty.")
@@ -682,7 +1262,7 @@ def search_diverse_focused_chunks(
     if len(clean_concepts) < 2:
         return search_similar_chunks(question, top_k=top_k, storage_dir=storage_dir)
 
-    index, chunks = load_vector_database(storage_dir)
+    index, chunks, cache_key = _fetch_corpus_for_search(storage_dir)
     if index.ntotal == 0:
         return []
 
@@ -692,51 +1272,164 @@ def search_diverse_focused_chunks(
     embeddings = np.asarray(embeddings, dtype=np.float32)
     faiss.normalize_L2(embeddings)
 
-    cand_k = min(max(top_k * 5, 16), index.ntotal)
+    cand_k = min(max(top_k * 30, 200), index.ntotal)
     scores_mat, indices_mat = index.search(embeddings, cand_k)
 
-    # Track full-question score + per-concept score for every candidate chunk idx
-    pool: dict[int, dict] = {}
-    max_concept_scores: list[float] = [0.0] * len(clean_concepts)
+    corpus_index = _get_corpus_lexical_index(chunks, cache_key=cache_key)
+    full_terms, full_ids, full_bigrams = _extract_query_terms(question)
+    penalize_toc = not any(
+        tok in (question or "").lower()
+        for tok in ("table of contents", "details of chapters", "list of figures", "toc")
+    )
+    full_idf, chunk_token_sets, chunk_lower_texts = _compute_query_idf_scores(
+        chunks,
+        full_terms,
+        full_ids,
+        corpus_index=corpus_index,
+    )
+    toc_flags = corpus_index["toc_flags"]
 
+    concept_lex_specs = []
+    lex_candidate_idxs = _collect_lexical_candidate_indices(
+        corpus_index,
+        full_terms,
+        full_ids,
+        full_idf,
+        max_candidates=max(top_k * 20, 100),
+        penalize_toc=penalize_toc,
+    )
+    for c_text in clean_concepts:
+        c_terms, c_ids, c_bigrams = _extract_query_terms(c_text)
+        c_idf, _, _ = _compute_query_idf_scores(
+            chunks,
+            c_terms,
+            c_ids,
+            corpus_index=corpus_index,
+        )
+        concept_lex_specs.append((c_terms, c_bigrams, c_idf))
+        lex_candidate_idxs.update(
+            _collect_lexical_candidate_indices(
+                corpus_index,
+                c_terms,
+                c_ids,
+                c_idf,
+                max_candidates=max(top_k * 12, 48),
+                penalize_toc=penalize_toc,
+            )
+        )
+
+    def _new_pool_entry(chunk_idx: int) -> dict[str, Any]:
+        return {
+            "idx": chunk_idx,
+            "chunk": chunks[chunk_idx],
+            "page": chunks[chunk_idx]["page"],
+            "text": chunks[chunk_idx]["text"],
+            "full_dense": 0.0,
+            "concept_dense": [0.0] * len(clean_concepts),
+            "full_lex": _score_chunk_lexical(
+                chunk_idx,
+                full_terms,
+                full_bigrams,
+                full_idf,
+                chunk_token_sets,
+                chunk_lower_texts,
+                penalize_toc=penalize_toc,
+                toc_flags=toc_flags,
+            ),
+            "concept_lex": [
+                _score_chunk_lexical(
+                    chunk_idx,
+                    c_terms,
+                    c_bigrams,
+                    c_idf,
+                    chunk_token_sets,
+                    chunk_lower_texts,
+                    penalize_toc=penalize_toc,
+                    toc_flags=toc_flags,
+                )
+                for c_terms, c_bigrams, c_idf in concept_lex_specs
+            ],
+        }
+
+    pool: dict[int, dict[str, Any]] = {}
     for row_idx, (row_scores, row_indices) in enumerate(zip(scores_mat, indices_mat)):
         for sc, idx in zip(row_scores, row_indices):
             if idx == -1:
                 continue
+            i = int(idx)
             sc_f = float(sc)
-            entry = pool.setdefault(
-                int(idx),
-                {
-                    "idx": int(idx),
-                    "page": chunks[int(idx)]["page"],
-                    "text": chunks[int(idx)]["text"],
-                    "full_score": 0.0,
-                    "concept_scores": [0.0] * len(clean_concepts),
-                },
-            )
+            if penalize_toc and toc_flags[i]:
+                sc_f *= 0.55
+            entry = pool.get(i)
+            if entry is None:
+                entry = _new_pool_entry(i)
+                pool[i] = entry
             if row_idx == 0:
-                entry["full_score"] = max(entry["full_score"], sc_f)
+                if sc_f > entry["full_dense"]:
+                    entry["full_dense"] = sc_f
             else:
                 c_pos = row_idx - 1
-                if sc_f > entry["concept_scores"][c_pos]:
-                    entry["concept_scores"][c_pos] = sc_f
-                if sc_f > max_concept_scores[c_pos]:
-                    max_concept_scores[c_pos] = sc_f
+                if sc_f > entry["concept_dense"][c_pos]:
+                    entry["concept_dense"][c_pos] = sc_f
+
+    # Inject any full-corpus lexical/identifier hits missed by FAISS top-k and compute exact dense scores
+    missing_lex_idxs = [idx for idx in lex_candidate_idxs if idx not in pool]
+    if missing_lex_idxs:
+        for idx in missing_lex_idxs:
+            cos_vec = np.asarray(_dense_cosine_for_chunk(index, embeddings, idx), dtype=np.float32)
+            if penalize_toc and toc_flags[idx]:
+                cos_vec = cos_vec * 0.55
+            entry = _new_pool_entry(idx)
+            entry["full_dense"] = float(cos_vec[0])
+            entry["concept_dense"] = [float(v) for v in cos_vec[1:]]
+            pool[idx] = entry
 
     if not pool:
         return []
 
     candidates = list(pool.values())
-    max_full = max(c["full_score"] for c in candidates)
-    full_floor = max(0.22, max_full * 0.65)
+    use_full_lex = any(c["full_lex"] >= 0.15 for c in candidates)
+    use_concept_lex = [
+        any(c["concept_lex"][i] >= 0.15 for c in candidates)
+        for i in range(len(clean_concepts))
+    ]
+    max_concept_scores: list[float] = [0.0] * len(clean_concepts)
 
-    # Pre-filter irrelevant candidates below sensible relevance floors
+    for c in candidates:
+        c["full_score"] = _blend_hybrid_score(
+            c["full_dense"],
+            c["full_lex"],
+            use_lexical=use_full_lex,
+        )
+        c_scores = []
+        for i in range(len(clean_concepts)):
+            blended = _blend_hybrid_score(
+                c["concept_dense"][i],
+                c["concept_lex"][i],
+                use_lexical=use_concept_lex[i],
+            )
+            c_scores.append(blended)
+            if blended > max_concept_scores[i]:
+                max_concept_scores[i] = blended
+        c["concept_scores"] = c_scores
+
+    if use_full_lex:
+        _apply_neighbor_continuity_boost(
+            pool,
+            chunks,
+            score_key="full_score",
+            dense_key="full_dense",
+        )
+
+    max_full = max(c["full_score"] for c in candidates)
+    full_floor = max(0.22, max_full * 0.60)
+
     relevant = [
         c for c in candidates
         if c["full_score"] >= full_floor
         or any(
             c["concept_scores"][i] >= max(0.32, max_concept_scores[i] * 0.78)
-            and c["full_score"] >= max(0.18, max_full * 0.55)
+            and c["full_score"] >= max(0.18, max_full * 0.50)
             for i in range(len(clean_concepts))
         )
     ]
@@ -747,7 +1440,6 @@ def search_diverse_focused_chunks(
     selected_texts: list[str] = []
     covered_concepts: set[int] = set()
 
-    # Select top_k chunks balancing overall question relevance with uncovered-concept representation
     while len(selected) < top_k:
         best_cand = None
         best_utility = -1e9
@@ -757,7 +1449,6 @@ def search_diverse_focused_chunks(
             if _is_overlapping_chunk(cand["text"], selected_texts):
                 continue
 
-            # Identify genuinely strong uncovered concepts this chunk addresses
             uncovered_bonus = 0.0
             for c_idx in range(len(clean_concepts)):
                 if c_idx in covered_concepts:
@@ -765,7 +1456,6 @@ def search_diverse_focused_chunks(
                 c_score = cand["concept_scores"][c_idx]
                 c_floor = max(0.32, max_concept_scores[c_idx] * 0.78)
                 if c_score >= c_floor:
-                    # Prefer candidates whose semantic match on this concept actually outweighs weaker unrelated hits
                     uncovered_bonus = max(uncovered_bonus, 0.14 + 0.10 * (c_score - c_floor))
 
             utility = cand["full_score"] + uncovered_bonus
@@ -778,38 +1468,238 @@ def search_diverse_focused_chunks(
 
         for c_idx in range(len(clean_concepts)):
             c_floor = max(0.32, max_concept_scores[c_idx] * 0.78)
-            # Mark concept covered if this chunk strongly matches it (avoid opposite-concept dominance when clearly lower than best concept score)
             other_scores = [best_cand["concept_scores"][j] for j in range(len(clean_concepts)) if j != c_idx]
             margin_ok = best_cand["concept_scores"][c_idx] >= (max(other_scores) - 0.025 if other_scores else 0.0)
             if best_cand["concept_scores"][c_idx] >= c_floor and margin_ok:
                 covered_concepts.add(c_idx)
 
-        display_score = max(best_cand["full_score"], max(best_cand["concept_scores"]))
-        selected.append(
-            {
-                "page": best_cand["page"],
-                "text": best_cand["text"],
-                "score": float(display_score),
-            }
-        )
+        selected.append(_format_chunk_result(best_cand["chunk"], best_cand["full_score"]))
         selected_texts.append(best_cand["text"])
 
-    # Fill remaining slots if deduplication stopped early
     if len(selected) < top_k:
         for cand in sorted(relevant, key=lambda c: c["full_score"], reverse=True):
             if len(selected) >= top_k:
                 break
             if any(s["page"] == cand["page"] and s["text"] == cand["text"] for s in selected):
                 continue
-            selected.append(
-                {
-                    "page": cand["page"],
-                    "text": cand["text"],
-                    "score": float(cand["full_score"]),
-                }
-            )
+            selected.append(_format_chunk_result(cand["chunk"], cand["full_score"]))
 
     return selected
+
+
+def search_chunks_for_pages(
+    pages: list[int],
+    question: str = "",
+    storage_dir: str = VECTOR_FOLDER,
+    *,
+    max_chunks_per_page: int = 4,
+) -> list[dict[str, Any]]:
+    """
+    Directly retrieve chunks belonging to explicitly requested PDF `pages`
+    from the tenant/document-isolated FAISS chunk store, preserving document order
+    and assigning valid semantic/lexical similarity scores.
+    """
+    target_pages = {int(p) for p in pages if isinstance(p, int) and p >= 1}
+    if not target_pages:
+        return []
+
+    index, chunks, cache_key = _fetch_corpus_for_search(storage_dir)
+    if not chunks or index.ntotal == 0:
+        return []
+
+    matched_by_page: dict[int, list[int]] = {}
+    for i, c in enumerate(chunks):
+        p = int(c["page"])
+        if p in target_pages:
+            matched_by_page.setdefault(p, []).append(i)
+    if not matched_by_page:
+        return []
+
+    matched_indices = [i for p in sorted(matched_by_page) for i in matched_by_page[p]]
+    dense_by_idx: dict[int, float] = {}
+    lex_by_idx: dict[int, float] = {}
+    clean_q = (question or "").strip()
+    if clean_q:
+        emb_model = get_embedding_model()
+        qvec = np.asarray(emb_model.encode([clean_q], convert_to_numpy=True), dtype=np.float32)
+        faiss.normalize_L2(qvec)
+        d_scores, d_indices = index.search(qvec, index.ntotal)
+        for sc, idx in zip(d_scores[0], d_indices[0]):
+            if idx != -1:
+                dense_by_idx[int(idx)] = float(sc)
+
+        corpus_index = _get_corpus_lexical_index(chunks, cache_key=cache_key)
+        q_terms, q_ids, q_bigrams = _extract_query_terms(clean_q)
+        idf_map, token_sets, lower_texts = _compute_query_idf_scores(
+            chunks, q_terms, q_ids, corpus_index=corpus_index
+        )
+        toc_flags = corpus_index["toc_flags"]
+        for i in matched_indices:
+            lex_by_idx[i] = _score_chunk_lexical(
+                i, q_terms, q_bigrams, idf_map, token_sets, lower_texts,
+                penalize_toc=False, toc_flags=toc_flags,
+            )
+
+    use_lexical = bool(lex_by_idx and any(val >= 0.15 for val in lex_by_idx.values()))
+    scored_by_idx: dict[int, tuple[float, float]] = {}
+    for i in matched_indices:
+        d = max(0.0, dense_by_idx.get(i, 0.0))
+        l = lex_by_idx.get(i, 0.0)
+        blended = _blend_hybrid_score(d, l, use_lexical=use_lexical and l > 0.0)
+        scored_by_idx[i] = (float(min(1.0, max(0.0, blended))), d)
+
+    chosen_indices: list[int] = []
+    for p in sorted(matched_by_page):
+        page_idxs = matched_by_page[p]
+        if len(page_idxs) > max_chunks_per_page and clean_q:
+            top_idxs = sorted(
+                page_idxs,
+                key=lambda idx: (-scored_by_idx[idx][0], -scored_by_idx[idx][1], idx),
+            )[:max_chunks_per_page]
+            top_idxs.sort()
+            chosen_indices.extend(top_idxs)
+        else:
+            chosen_indices.extend(page_idxs[:max_chunks_per_page])
+
+    chosen_indices.sort()
+    return [_format_chunk_result(chunks[i], scored_by_idx[i][0]) for i in chosen_indices]
+
+
+def expand_continuation_chunks(
+    selected_chunks: list[dict[str, Any]],
+    question: str,
+    storage_dir: str = VECTOR_FOLDER,
+    *,
+    max_extra: int = 2,
+    max_total_words: int = 1800,
+) -> list[dict[str, Any]]:
+    """
+    Bridge section-heading / cross-page-boundary splits cleanly by checking immediate
+    previous/next chunks of the top retrieved anchors, preserving exact page numbers
+    and bounding total prompt context size.
+    """
+    if not selected_chunks or max_extra <= 0:
+        return list(selected_chunks)
+
+    _, chunks, cache_key = _fetch_corpus_for_search(storage_dir)
+    if not chunks:
+        return list(selected_chunks)
+
+    idx_by_key: dict[tuple[int, str], int] = {
+        (int(c["page"]), str(c["text"])): i for i, c in enumerate(chunks)
+    }
+
+    corpus_index = _get_corpus_lexical_index(chunks, cache_key=cache_key)
+    query_terms, identifiers, bigrams = _extract_query_terms(question)
+    idf_map, chunk_token_sets, chunk_lower_texts = _compute_query_idf_scores(
+        chunks,
+        query_terms,
+        identifiers,
+        corpus_index=corpus_index,
+    )
+    toc_flags = corpus_index["toc_flags"]
+
+    selected_idxs: set[int] = set()
+    anchor_items: list[tuple[int, dict[str, Any]]] = []
+    for item in selected_chunks:
+        c_idx = item.get("chunk_index")
+        if not (isinstance(c_idx, int) and 0 <= c_idx < len(chunks) and int(chunks[c_idx]["page"]) == int(item["page"])):
+            c_idx = idx_by_key.get((int(item["page"]), str(item["text"])))
+        if c_idx is not None:
+            selected_idxs.add(c_idx)
+            anchor_items.append((c_idx, item))
+
+    total_words = sum(len(str(item.get("text") or "").split()) for item in selected_chunks)
+    extras: list[tuple[int, dict[str, Any]]] = []
+    selected_texts = [str(item.get("text") or "") for item in selected_chunks]
+
+    _page_hdr_re = re.compile(
+        r"^(?:PAGE\s+NUMBER\s*:\s*\d+\s*)?(?:\[PRINTED TEXT\]\s*)?",
+        flags=re.IGNORECASE,
+    )
+    for c_idx, anchor in anchor_items[:6]:
+        if len(extras) >= max_extra:
+            break
+        anchor_text = _page_hdr_re.sub("", str(anchor.get("text") or "").strip()).strip()
+        anchor_page = int(anchor["page"])
+        anchor_score = float(anchor.get("score", 0.0))
+
+        starts_mid = bool(
+            anchor_text
+            and (
+                anchor_text[0] in "•-*–"
+                or anchor_text[0].islower()
+            )
+        )
+        candidate_offsets: list[int] = []
+        if starts_mid:
+            candidate_offsets.append(-1)
+        candidate_offsets.append(1)
+
+        for offset in candidate_offsets:
+            if len(extras) >= max_extra:
+                break
+            nb_idx = c_idx + offset
+            if nb_idx < 0 or nb_idx >= len(chunks) or nb_idx in selected_idxs:
+                continue
+            nb_chunk = chunks[nb_idx]
+            nb_page = int(nb_chunk["page"])
+            if abs(nb_page - anchor_page) > 1:
+                continue
+            nb_text = str(nb_chunk["text"])
+            nb_body = _page_hdr_re.sub("", nb_text.strip()).strip()
+            nb_starts_mid = bool(nb_body and (nb_body[0] in "•-*–" or nb_body[0].islower()))
+            nb_words = len(nb_text.split())
+            if total_words + nb_words > max_total_words:
+                continue
+            if _is_overlapping_chunk(nb_text, selected_texts, overlap_threshold=0.72):
+                continue
+
+            nb_lex = _score_chunk_lexical(
+                nb_idx,
+                query_terms,
+                bigrams,
+                idf_map,
+                chunk_token_sets,
+                chunk_lower_texts,
+                toc_flags=toc_flags,
+            )
+            anchor_rare = chunk_token_sets[c_idx]
+            nb_rare = chunk_token_sets[nb_idx]
+            shared_domain = len(anchor_rare & nb_rare)
+            if offset == -1:
+                keep_nb = starts_mid and (nb_lex >= 0.14 or shared_domain >= 3)
+            else:
+                keep_nb = (
+                    (nb_starts_mid and (nb_lex >= 0.14 or not query_terms or shared_domain >= 1))
+                    or (nb_lex >= 0.28 and shared_domain >= 2)
+                )
+            if keep_nb:
+                selected_idxs.add(nb_idx)
+                selected_texts.append(nb_text)
+                total_words += nb_words
+                extras.append(
+                    (
+                        nb_idx,
+                        _format_chunk_result(
+                            nb_chunk,
+                            round(max(0.0, min(anchor_score * 0.92, anchor_score - 0.01)), 4),
+                        ),
+                    )
+                )
+
+    if not extras:
+        return list(selected_chunks)
+
+    combined = list(selected_chunks) + [item for _, item in extras]
+    def _doc_order_key(item: dict[str, Any]) -> tuple[int, int]:
+        pos = item.get("chunk_index")
+        if not isinstance(pos, int):
+            pos = idx_by_key.get((int(item["page"]), str(item["text"])))
+        return (int(item["page"]), pos if pos is not None else 10**9)
+
+    combined.sort(key=_doc_order_key)
+    return combined
 
 
 def _normalize_words(text: str) -> set[str]:
@@ -935,13 +1825,7 @@ def search_document_wide_chunks(
         if _is_overlapping_chunk(cand["text"], selected_texts):
             return False
 
-        selected.append(
-            {
-                "page": page_num,
-                "text": cand["text"],
-                "score": cand["score"],
-            }
-        )
+        selected.append(_format_chunk_result(chunks[cand["idx"]], cand["score"]))
         selected_indices.add(cand["idx"])
         selected_texts.append(cand["text"])
         page_counts[page_num] = page_counts.get(page_num, 0) + 1

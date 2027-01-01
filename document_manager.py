@@ -57,14 +57,14 @@ def get_max_pdf_pages() -> int:
     return DEFAULT_MAX_PDF_PAGES
 
 
-def get_max_upload_size_bytes() -> int:
-    """Return configured maximum upload size in bytes without requiring Streamlit runtime."""
+def get_max_upload_size_mb() -> int:
+    """Return configured maximum upload size in MB consistently across UI and backend."""
     env_raw = (os.getenv("MAX_UPLOAD_SIZE_MB") or "").strip()
     if env_raw:
         try:
             val = int(env_raw)
             if val > 0:
-                return val * 1024 * 1024
+                return val
         except ValueError:
             pass
     try:
@@ -72,10 +72,15 @@ def get_max_upload_size_bytes() -> int:
 
         configured = st.get_option("server.maxUploadSize")
         if configured and int(configured) > 0:
-            return int(configured) * 1024 * 1024
+            return int(configured)
     except Exception:
         pass
-    return DEFAULT_MAX_UPLOAD_SIZE_MB * 1024 * 1024
+    return DEFAULT_MAX_UPLOAD_SIZE_MB
+
+
+def get_max_upload_size_bytes() -> int:
+    """Return configured maximum upload size in bytes without requiring Streamlit runtime."""
+    return get_max_upload_size_mb() * 1024 * 1024
 
 
 # ==========================================
@@ -452,11 +457,12 @@ def atomic_write_bytes(
     payload = bytes(data)
     tmp_path: Path | None = None
     try:
+        # Keep temp filename compact so long target names never exceed Windows MAX_PATH (260).
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=str(parent_dir),
-            prefix=f".{safe_dest.stem}.",
-            suffix=f".{uuid.uuid4().hex[:8]}.tmp",
+            prefix=f".atom_{uuid.uuid4().hex[:8]}_",
+            suffix=".tmp",
             delete=False,
         ) as tmp_file:
             tmp_path = Path(tmp_file.name)
@@ -556,6 +562,22 @@ def get_tenant_document_dir(
     )
 
 
+def _build_managed_pdf_filename(
+    doc_hex: str,
+    original_filename: str,
+    target_dir: Path,
+) -> str:
+    """Build a `{doc_hex}_{stem}.pdf` filename bounded safely below OS path-length limits."""
+    dir_len = len(os.path.abspath(str(target_dir)))
+    # Keep complete destination path <= 240 chars to stay well below Windows MAX_PATH (260).
+    max_stem_len = 240 - dir_len - 1 - len(doc_hex) - 1 - 4
+    if max_stem_len <= 0:
+        return f"{doc_hex}_.pdf"
+    raw_stem = Path(original_filename).stem or "document"
+    bounded_stem = raw_stem[:max_stem_len].rstrip(" .") or "d"
+    return f"{doc_hex}_{bounded_stem}.pdf"
+
+
 def save_uploaded_pdf(
     uploaded_file: Any,
     *,
@@ -571,33 +593,46 @@ def save_uploaded_pdf(
     original_filename, file_bytes, total_pages = validate_uploaded_pdf(uploaded_file)
 
     doc_hex = uuid.UUID(str(document_id)).hex if document_id is not None else uuid.uuid4().hex
-    saved_filename = f"{doc_hex}_{original_filename}"
 
+    created_doc_dir = False
+    target_dir: Path
     if tenant_user_id is not None:
         doc_dir = get_tenant_document_dir(tenant_user_id, doc_hex)
         if doc_dir.exists():
             raise PDFValidationError("Document storage namespace already exists.")
         doc_dir.mkdir(parents=True, exist_ok=False)
-        pdf_path = resolve_managed_path(
-            doc_dir / saved_filename,
-            doc_dir,
-            require_prefix=f"{doc_hex}_",
-        )
+        created_doc_dir = True
+        target_dir = doc_dir
     else:
         DOCUMENTS_FOLDER.mkdir(parents=True, exist_ok=True)
-        pdf_path = resolve_managed_path(
-            DOCUMENTS_FOLDER / saved_filename,
-            DOCUMENTS_FOLDER,
-            require_prefix=f"{doc_hex}_",
-        )
+        target_dir = DOCUMENTS_FOLDER
 
-    atomic_write_bytes(
-        pdf_path,
-        file_bytes,
-        allowed_dir=doc_dir if tenant_user_id is not None else DOCUMENTS_FOLDER,
+    saved_filename = _build_managed_pdf_filename(doc_hex, original_filename, target_dir)
+    pdf_path = resolve_managed_path(
+        target_dir / saved_filename,
+        target_dir,
         require_prefix=f"{doc_hex}_",
-        create_dir=True,
     )
+
+    try:
+        atomic_write_bytes(
+            pdf_path,
+            file_bytes,
+            allowed_dir=target_dir,
+            require_prefix=f"{doc_hex}_",
+            create_dir=True,
+        )
+    except Exception:
+        if created_doc_dir and target_dir.exists():
+            try:
+                _safe_rmtree_managed(
+                    target_dir,
+                    get_tenant_root_dir(tenant_user_id),
+                    require_prefix=doc_hex,
+                )
+            except Exception:
+                pass
+        raise
 
     return {
         "document_id": doc_hex,
@@ -656,7 +691,7 @@ def process_document(
         )
 
         extracted_text = ocr_result["text"]
-        if not extracted_text.strip():
+        if not extracted_text.strip() or int(ocr_result.get("successful_pages", 0)) <= 0:
             raise PDFValidationError("No text could be extracted from the PDF.")
 
         logger.info("Building vector database for document %s.", document_id)
@@ -666,6 +701,9 @@ def process_document(
             storage_dir=str(storage_dir),
         )
 
+        has_unresolved = bool(
+            ocr_result.get("has_unresolved_failed_pages") or ocr_result.get("failed_pages")
+        )
         metadata = {
             "document_id": document_id,
             "original_filename": original_filename,
@@ -673,11 +711,15 @@ def process_document(
             "storage_dir": str(storage_dir),
             "total_pages": ocr_result["total_pages"],
             "successful_pages": ocr_result["successful_pages"],
+            "native_pages": int(ocr_result.get("native_pages", 0)),
+            "ocr_pages": int(ocr_result.get("ocr_pages", 0)),
+            "blank_pages": len(ocr_result.get("blank_pages") or []),
             "failed_pages": len(ocr_result["failed_pages"]),
+            "has_unresolved_failed_pages": has_unresolved,
             "total_chunks": vector_result["total_chunks"],
             "vector_dimensions": vector_result["vector_dimensions"],
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "status": "completed",
+            "status": "partial_extraction" if has_unresolved else "completed",
         }
         if tenant_user_id is not None:
             metadata["user_id"] = str(uuid.UUID(str(tenant_user_id)))
@@ -746,8 +788,11 @@ def process_document(
 # 5. DOCUMENT RETRIEVAL & SAFE DELETION
 # ==========================================
 
+_VISIBLE_LOCAL_DOCUMENT_STATUSES = frozenset({"completed", "partial_extraction"})
+
+
 def get_all_documents() -> list[dict[str, Any]]:
-    """Return metadata of all successfully processed PDFs."""
+    """Return metadata of all usable local PDFs (completed and partial extractions)."""
     documents: list[dict[str, Any]] = []
 
     if not DOCUMENT_DATA_FOLDER.exists() or _is_link_or_junction(DOCUMENT_DATA_FOLDER):
@@ -777,7 +822,7 @@ def get_all_documents() -> list[dict[str, Any]]:
         try:
             with open(metadata_path, "r", encoding="utf-8") as file:
                 metadata = json.load(file)
-            if isinstance(metadata, dict) and metadata.get("status") == "completed":
+            if isinstance(metadata, dict) and metadata.get("status") in _VISIBLE_LOCAL_DOCUMENT_STATUSES:
                 documents.append(_normalize_loaded_metadata(metadata, folder_id))
         except (OSError, json.JSONDecodeError):
             continue
@@ -869,6 +914,13 @@ def delete_document(document_id: str) -> bool:
         DOCUMENT_DATA_FOLDER,
         require_prefix=normalized_id,
     )
+
+    try:
+        import vector_database
+
+        vector_database.invalidate_vector_database_cache(storage_dir)
+    except Exception:
+        pass
 
     logger.info("Deleted document %s cleanly.", normalized_id)
     return True

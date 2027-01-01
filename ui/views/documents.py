@@ -33,6 +33,7 @@ from ui.services import (
     list_user_documents_with_status,
     log_and_format_error,
     remove_document,
+    resolve_document_display_status,
     retry_job,
 )
 from ui.state import (
@@ -181,20 +182,21 @@ def render_documents_page(documents: list[dict[str, Any]]) -> None:
             doc_status = str(doc.get("status", "completed")).lower()
             ocr_job = doc.get("ocr_job") if pg_mode else None
             sum_job = doc.get("summary_job") if pg_mode else None
-            if doc_status != "completed" and ocr_job and ocr_job.get("is_active"):
-                effective_status = "processing" if ocr_job.get("status") == "running" else "pending"
-            else:
-                effective_status = doc_status
+            effective_status, failed_ocr_pages = resolve_document_display_status(
+                doc,
+                ocr_job=ocr_job,
+                pg_mode=pg_mode,
+                check_ocr_failures=True,
+            )
 
             try:
                 file_size = format_file_size(doc.get("pdf_path", ""), document_id=doc_id)
-                index_ok = (
-                    doc_status == "completed"
-                    and check_document_index_exists(
-                        doc.get("storage_dir", ""),
-                        document_id=doc_id,
-                    )
+                has_index = check_document_index_exists(
+                    doc.get("storage_dir", ""),
+                    document_id=doc_id,
                 )
+                index_ok = effective_status == "completed" and has_index
+                is_partial = (not pg_mode) and (effective_status == "partial_extraction") and has_index
             except OwnershipViolationError:
                 invalidate_documents_cache()
                 continue
@@ -202,6 +204,7 @@ def render_documents_page(documents: list[dict[str, Any]]) -> None:
             upload_date = format_date_short(doc.get("created_at"))
             total_pages = doc.get("total_pages", 0)
             total_chunks = doc.get("total_chunks", 0)
+            failed_pages_cnt = max(int(doc.get("failed_pages") or 0), len(failed_ocr_pages))
 
             if index_ok:
                 status_pill = (
@@ -209,6 +212,8 @@ def render_documents_page(documents: list[dict[str, Any]]) -> None:
                     '<span style="width:6px;height:6px;border-radius:50%;background:#10B981;display:inline-block;"></span>'
                     "Completed</span>"
                 )
+            elif is_partial or effective_status == "partial_extraction":
+                status_pill = '<span class="status-pill status-pill-warn">Partial extraction</span>'
             elif effective_status == "pending":
                 status_pill = '<span class="status-pill status-pill-accent">Queued</span>'
             elif effective_status == "processing":
@@ -282,6 +287,13 @@ def render_documents_page(documents: list[dict[str, Any]]) -> None:
                             and sum_job.get("error_summary")
                         ):
                             st.warning(f"Summary job: {sum_job['error_summary']}")
+                    elif effective_status == "partial_extraction":
+                        if failed_pages_cnt > 0:
+                            st.warning(
+                                f"Partial extraction: {failed_pages_cnt} page(s) failed OCR and may be missing."
+                            )
+                        else:
+                            st.warning("Partial extraction: some pages may be missing from extracted text.")
 
                     if not pending_del:
                         btn_open, btn_del = st.columns([2.2, 1.0])
@@ -290,7 +302,7 @@ def render_documents_page(documents: list[dict[str, Any]]) -> None:
                                 "Open Workspace",
                                 type="primary",
                                 icon=":material/open_in_new:",
-                                disabled=not (index_ok and doc_id in ready_docs_by_id),
+                                disabled=not ((index_ok or is_partial) and doc_id in ready_docs_by_id),
                                 width="stretch",
                                 key=f"doc_card_open_{doc_id}",
                             ):

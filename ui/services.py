@@ -76,33 +76,7 @@ def format_friendly_error(
     Map technical exceptions or provider error strings to safe, user-friendly
     messages without exposing file paths, tracebacks, or API implementation details.
     """
-    text = str(raw_error or "").lower()
-
-    if any(tok in text for tok in ("429", "rate limit", "503", "unavailable", "quota", "overloaded", "high demand")):
-        return (
-            f"The AI service is temporarily busy or rate-limited while processing your {operation}. "
-            "Please wait a moment and try again."
-        )
-    if any(tok in text for tok in ("api key", "401", "403", "unauthorized", "permission", "authentication")):
-        return (
-            "AI provider credentials are missing or were rejected. "
-            "Please check your API configuration in Settings or .env."
-        )
-    if any(tok in text for tok in ("timeout", "timed out", "connection", "network", "dns", "ssl")):
-        return (
-            f"A network or timeout issue interrupted your {operation}. "
-            "Please check your internet connection and try again."
-        )
-    if any(tok in text for tok in ("not found", "no such file", "filenotfound", "faiss", "chunks file", "inconsistent")):
-        return (
-            "Required document data or search index files could not be loaded. "
-            "Try reopening or re-processing the document."
-        )
-    if any(tok in text for tok in ("max_reduce_words", "oversized", "maximum depth", "stalled", "context")):
-        return (
-            "The document content could not be condensed within the configured summary size limits. "
-            "Please try regenerating or reducing batch size."
-        )
+    # Check specific typed exceptions FIRST so loose text substrings cannot misclassify them
     if isinstance(raw_error, QueueModeError):
         return "Background queue operations are available only in PostgreSQL mode."
     if isinstance(raw_error, DuplicateActiveJobError):
@@ -113,6 +87,66 @@ def format_friendly_error(
         return "This document or job is no longer available in your workspace."
     if isinstance(raw_error, document_manager.PDFValidationError):
         return redact_sensitive_text(str(raw_error))
+    if isinstance(raw_error, PermissionError) or (
+        isinstance(raw_error, OSError) and getattr(raw_error, "errno", None) in (errno.EACCES, errno.EPERM)
+    ):
+        return (
+            f"A file permission issue prevented completing your {operation}. "
+            "Please close any program locking the file and try again."
+        )
+    if isinstance(raw_error, FileNotFoundError):
+        if "upload" in str(operation or "").lower():
+            return (
+                "The uploaded PDF file could not be stored safely in your workspace. "
+                "Please check available disk space or try again with a shorter filename."
+            )
+        return (
+            "Required document data or search index files could not be loaded. "
+            "Try reopening or re-processing the document."
+        )
+    if isinstance(raw_error, (TimeoutError, requests.Timeout, ConnectionError, requests.ConnectionError)):
+        return (
+            f"A network or timeout issue interrupted your {operation}. "
+            "Please check your internet connection and try again."
+        )
+
+    text = str(raw_error or "").lower()
+
+    if any(tok in text for tok in ("429", "rate limit", "503", "unavailable", "quota", "overloaded", "high demand")):
+        return (
+            f"The AI service is temporarily busy or rate-limited while processing your {operation}. "
+            "Please wait a moment and try again."
+        )
+    if any(tok in text for tok in ("[errno 13]", "access is denied", "sharing violation")):
+        return (
+            f"A file permission issue prevented completing your {operation}. "
+            "Please close any program locking the file and try again."
+        )
+    if any(tok in text for tok in ("api key", "api_key", "401", "403", "unauthorized", "permission_denied", "authentication")):
+        return (
+            "AI provider credentials are missing or were rejected. "
+            "Please check your API configuration in Settings or .env."
+        )
+    if any(tok in text for tok in ("timeout", "timed out", "connection", "network", "dns", "ssl")):
+        return (
+            f"A network or timeout issue interrupted your {operation}. "
+            "Please check your internet connection and try again."
+        )
+    if any(tok in text for tok in ("not found", "no such file", "filenotfound", "faiss", "chunks file", "inconsistent")):
+        if "upload" in str(operation or "").lower():
+            return (
+                "The uploaded PDF file could not be stored safely in your workspace. "
+                "Please check available disk space or try again with a shorter filename."
+            )
+        return (
+            "Required document data or search index files could not be loaded. "
+            "Try reopening or re-processing the document."
+        )
+    if any(tok in text for tok in ("max_reduce_words", "oversized", "maximum depth", "stalled", "context")):
+        return (
+            "The document content could not be condensed within the configured summary size limits. "
+            "Please try regenerating or reducing batch size."
+        )
     if isinstance(raw_error, ValueError) or "please enter" in text or "cannot be empty" in text:
         return "The input provided could not be processed. Please review it and try again."
 
@@ -185,6 +219,8 @@ def invalidate_documents_cache() -> None:
     _parse_extracted_pages_cached.clear()
     _get_failed_ocr_pages_cached.clear()
     _lookup_page_excerpts_cached.clear()
+    # Also clear the FAISS vector database cache (thread-safe LRU in vector_database.py)
+    vector_database.invalidate_vector_database_cache()
 
 
 def _resolve_pg_user_id(user_id: uuid.UUID | str | None = None) -> uuid.UUID:
@@ -1412,9 +1448,8 @@ def ask_document_question(
 # ==========================================
 
 def get_max_upload_size_mb() -> int:
-    """Read the actual configured Streamlit max upload size in MB."""
-    configured = st.get_option("server.maxUploadSize")
-    return int(configured) if configured else 200
+    """Return the active backend/Streamlit maximum upload size in MB."""
+    return document_manager.get_max_upload_size_mb()
 
 
 def get_backend_config() -> dict[str, Any]:
@@ -1938,6 +1973,58 @@ def get_failed_ocr_pages(
     text_mtime = text_path.stat().st_mtime if (text_path is not None and text_path.exists()) else 0.0
     report_mtime = report_path.stat().st_mtime if (report_path is not None and report_path.exists()) else 0.0
     return dict(_get_failed_ocr_pages_cached(scope, str(base), text_mtime, report_mtime))
+
+
+def resolve_document_display_status(
+    doc: dict[str, Any],
+    *,
+    ocr_job: dict[str, Any] | None = None,
+    pg_mode: bool | None = None,
+    check_ocr_failures: bool = True,
+) -> tuple[str, dict[int, str]]:
+    """
+    Derive the authoritative UI display status `(effective_status, failed_ocr_pages)`
+    across Dashboard, Documents, and Workspace without rewriting persisted metadata.
+    Treats `failed_pages > 0`, unresolved flags, or failed OCR page markers as
+    `partial_extraction` even on legacy local metadata stamped `status='completed'`.
+    """
+    is_pg = is_postgres_mode() if pg_mode is None else bool(pg_mode)
+    raw_status = str(doc.get("status", "completed")).lower()
+    active_job = ocr_job if ocr_job is not None else (doc.get("ocr_job") if is_pg else None)
+
+    if raw_status != "completed" and active_job and active_job.get("is_active"):
+        eff = "processing" if active_job.get("status") == "running" else "pending"
+        return eff, {}
+
+    has_failed_count = int(doc.get("failed_pages") or 0) > 0
+    has_unresolved_flag = bool(doc.get("has_unresolved_failed_pages"))
+    failed_map: dict[int, str] = {}
+
+    if check_ocr_failures and (
+        raw_status in ("completed", "partial_extraction")
+        or has_failed_count
+        or has_unresolved_flag
+    ):
+        storage_dir = str(doc.get("storage_dir") or "").strip()
+        if storage_dir:
+            try:
+                failed_map = get_failed_ocr_pages(
+                    storage_dir,
+                    document_id=doc.get("document_id"),
+                )
+            except Exception:
+                failed_map = {}
+
+    has_any_partial_failure = (
+        raw_status == "partial_extraction"
+        or has_failed_count
+        or has_unresolved_flag
+        or bool(failed_map)
+    )
+    if has_any_partial_failure and raw_status not in ("failed", "pending", "processing"):
+        return "partial_extraction", failed_map
+
+    return raw_status, failed_map
 
 
 @st.cache_data(show_spinner=False, max_entries=128)

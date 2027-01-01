@@ -34,6 +34,7 @@ from ui.services import (
     log_and_format_error,
     normalize_source_references,
     render_pdf_page,
+    resolve_document_display_status,
     retry_job,
     run_full_document_summary,
     safe_page_number,
@@ -142,14 +143,23 @@ def _render_pdf_viewer_column(doc: dict[str, Any]) -> None:
     index_ok = check_document_index_exists(doc.get("storage_dir", ""), document_id=doc_id)
     file_size = format_file_size(doc.get("pdf_path", ""), document_id=doc_id)
     file_svg = lucide_icon("file-text", size=17, color="#6366F1")
-
-    status_pill = (
-        '<span class="status-pill status-pill-success">'
-        '<span style="width:6px;height:6px;border-radius:50%;background:#10B981;display:inline-block;"></span>'
-        "Indexed & Ready</span>"
-        if index_ok
-        else '<span class="status-pill status-pill-warn">Index Missing</span>'
+    effective_status, failed_ocr_pages = resolve_document_display_status(
+        doc,
+        pg_mode=is_postgres_mode(),
+        check_ocr_failures=True,
     )
+    is_partial_doc = effective_status == "partial_extraction"
+
+    if not index_ok:
+        status_pill = '<span class="status-pill status-pill-warn">Index Missing</span>'
+    elif is_partial_doc:
+        status_pill = '<span class="status-pill status-pill-warn">Partial extraction</span>'
+    else:
+        status_pill = (
+            '<span class="status-pill status-pill-success">'
+            '<span style="width:6px;height:6px;border-radius:50%;background:#10B981;display:inline-block;"></span>'
+            "Indexed & Ready</span>"
+        )
 
     st.html(
         f"""
@@ -171,6 +181,17 @@ def _render_pdf_viewer_column(doc: dict[str, Any]) -> None:
         </div>
         """
     )
+
+    if is_partial_doc:
+        if failed_ocr_pages:
+            missing_list = ", ".join(str(p) for p in sorted(failed_ocr_pages))
+            st.warning(
+                f"Partial extraction: PDF page(s) {missing_list} failed OCR and may be missing from answers."
+            )
+        else:
+            st.warning(
+                "Partial extraction: some pages failed extraction and may be missing from answers."
+            )
 
     # Responsive Toolbar: Navigation group + Zoom group
     with st.container(key="ws_pdf_toolbar"):
